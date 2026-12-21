@@ -169,7 +169,11 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             10.0, 45.0, 20.0, GRAY,
         );
 
-        if is_quit_requested() {
+        // Quit: the window-close button / Cmd+Q (macroquad's own
+        // detection), plus Cmd+W — the macOS "close window" convention,
+        // which macroquad does not catch on its own.
+        let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+        if is_quit_requested() || (cmd_held && is_key_pressed(KeyCode::W)) {
             break;
         }
         next_frame().await;
