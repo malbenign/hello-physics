@@ -1,0 +1,36 @@
+// HelloPhysics — a "hello, world" 2D physics engine in Rust.
+//
+// One particle, gravity, and a timed force vector, rendered with macroquad.
+// The engine and the renderer live in separate modules and run on separate
+// threads; they only ever talk through the messages in `messages.rs` —
+// commands in, snapshots out, no shared mutable state, no locks.
+//
+// This file only wires everything together: create the channels, start the
+// physics thread, run the renderer, then shut down cleanly.
+//
+// Press SPACE to relight the thrust.
+
+mod engine;
+mod messages;
+mod renderer;
+
+use std::sync::mpsc;
+
+use crate::messages::{Command, Snapshot};
+
+#[macroquad::main("HelloPhysics")]
+async fn main() {
+    // The two halves of the boundary: commands renderer -> engine,
+    // snapshots engine -> renderer (capacity 1 = "latest wins").
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (snap_tx, snap_rx) = mpsc::sync_channel::<Snapshot>(1);
+
+    let physics = engine::spawn_physics(cmd_rx, snap_tx);
+
+    // cmd_tx is borrowed so we keep the right to send Command::Quit below.
+    renderer::run(&cmd_tx, snap_rx).await;
+
+    // Clean shutdown
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = physics.join();
+}
