@@ -17,9 +17,15 @@
 //! from it, and keeps no copy — messages across threads, borrows within
 //! a thread, one owner per piece of state.
 
-use crate::messages::{Command, EntityId, EntitySnapshot, Snapshot};
+use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::Sender;
+
+/// What a click drops into the world: Cmd+click a circle of this
+/// radius, Cmd+Shift+click a box of this half-extent — both 10 px
+/// across, so the world's weight balance doesn't shift with the shape.
+const SPAWN_RADIUS: f32 = 5.0;
+const SPAWN_HALF: f32 = 5.0;
 
 /// The frame's input state machine.
 ///
@@ -33,12 +39,12 @@ use std::sync::mpsc::Sender;
 ///     observation lags a tick behind.
 ///   * `controlled` — the current control anchor, an `EntityId`. Seeded
 ///     from the token the first time that entity is observed, then MOVED
-///     by TAB / Shift+TAB through the particles ordered by position. It
+    ///     by TAB / Shift+TAB through the bodies ordered by position. It
 ///     is STORED, not re-derived every frame: cycling is user intent, and
 ///     the anchor must survive frames in which no key is pressed.
 ///   * Self-healing — if the anchor goes stale (its entity vanishes from
 ///     observations), it re-seeds from the token entity, else falls back
-///     to the first particle in order. Control never dies while particles
+    ///     to the first body in order. Control never dies while bodies
 ///     exist.
 ///
 /// The token is still a CORRELATION id, not an address: the engine copies
@@ -49,7 +55,7 @@ pub struct Input {
     /// Unique label for the next spawn request.
     next_token: u32,
     /// The token of the FIRST spawn request — the one that becomes the
-    /// controlled particle. Set at send time, never cleared.
+    /// controlled body. Set at send time, never cleared.
     controlled_token: Option<u32>,
     /// The current control anchor, moved by TAB / Shift+TAB. Seeded from
     /// `controlled_token` once that entity is observed.
@@ -77,16 +83,24 @@ impl Input {
         latest: Option<&Snapshot>,
     ) -> Option<EntityId> {
         // --- Spawn ----------------------------------------------------------
-        // Cmd+click spawns a particle (any number). The FIRST request earns
-        // the correlation token, so we can tell which entity becomes the
-        // initial controlled one once the engine publishes it.
+        // Cmd+click spawns a body (any number): a circle, or a box with
+        // Shift also held. The FIRST request earns the correlation token,
+        // so we can tell which entity becomes the initial controlled one
+        // once the engine publishes it.
         if is_mouse_button_pressed(MouseButton::Left) {
             let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
             if cmd_held {
                 let (mx, my) = mouse_position();
+                let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+                let shape = if shift_held {
+                    Shape::Box { half_extents: Vec2::new(SPAWN_HALF, SPAWN_HALF) }
+                } else {
+                    Shape::Circle { radius: SPAWN_RADIUS }
+                };
                 let _ = cmd_tx.send(Command::Spawn {
                     position: Vec2::new(mx, my),
                     velocity: Vec2::ZERO,
+                    shape,
                     token: self.next_token,
                 });
                 if self.controlled_token.is_none() {
@@ -97,7 +111,7 @@ impl Input {
         }
 
         // --- Observe --------------------------------------------------------
-        // Particles in cycling order: left to right, top to bottom (screen y
+        // Bodies in cycling order: left to right, top to bottom (screen y
         // grows downward, so "top" is the smaller y). Borrowed from `latest`.
         let ordered: Vec<&EntitySnapshot> = match latest {
             Some(s) => {
@@ -115,7 +129,7 @@ impl Input {
 
         // (Re)seed the anchor when it is missing or has gone stale. Prefer
         // the token entity (the first-spawned, i.e. "the" controlled one);
-        // fall back to the first particle in order.
+        // fall back to the first body in order.
         let stale = match self.controlled {
             Some(id) => !ordered.iter().any(|e| e.id == id),
             None => true,
@@ -131,7 +145,7 @@ impl Input {
 
         // --- Cycle ----------------------------------------------------------
         // TAB moves the anchor forward, Shift+TAB backward, wrapping around.
-        // From no anchor, forward lands on the first particle, backward on
+        // From no anchor, forward lands on the first body, backward on
         // the last.
         if is_key_pressed(KeyCode::Tab) && !ordered.is_empty() {
             let backward = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);

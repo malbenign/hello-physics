@@ -1,12 +1,13 @@
 //! The simulation side ("the engine").
 //!
 //! Owns all physics state and runs on its own thread at a fixed 60 Hz tick.
-//! Particles live in a generational arena (`World`); the renderer addresses
-//! them only by the `EntityId` names published in snapshots. `Particle`,
-//! `TimedForce` and the arena are deliberately private to this module:
-//! nothing outside can touch the simulation except through `messages`.
+//! Bodies live in a generational arena (`World`); the renderer addresses
+//! them only by the `EntityId` names published in snapshots. `Body`,
+//! `TimedForce`, the contact solver and the arena are deliberately private
+//! to this module: nothing outside can touch the simulation except
+//! through `messages`.
 
-use crate::messages::{Command, EntityId, EntitySnapshot, Snapshot};
+use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::math::Vec2;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -16,48 +17,85 @@ use std::time::{Duration, Instant};
 /// one tick behind.
 pub const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
-/// Particle radius — shared with the renderer so the drawn circle matches
-/// the collision size.
-pub const RADIUS: f32 = 5.0;
+/// Mass per unit area. The client chooses a body's SHAPE; mass follows
+/// from shape × density, so physics policy stays engine-side. Tuned so
+/// spawn-sized bodies weigh about what the old flat `mass: 1.0` did —
+/// thrust feel is close to unchanged.
+const DENSITY: f32 = 0.01;
 
-/// Fraction of speed kept when bouncing.
+/// Fraction of speed kept when bouncing — walls and body-body contacts
+/// alike.
 const RESTITUTION: f32 = 0.3;
+
+/// Overlaps are corrected by `CORRECTION_PERCENT` of the depth beyond
+/// `PENETRATION_SLOP` per tick. The slop keeps resting contacts from
+/// jittering; the percentage keeps multi-body chains from overshooting.
+const PENETRATION_SLOP: f32 = 0.01;
+const CORRECTION_PERCENT: f32 = 0.8;
 
 // ---------- Simulation ----------
 
+/// A rigid body: a shape, a state, and the mass that shape implies.
+/// Mass is derived, never chosen — the client picks the shape, the
+/// engine decides how much it weighs.
 #[derive(Clone, Copy)]
-struct Particle {
+struct Body {
+    shape: Shape,
     position: Vec2,
     velocity: Vec2,
     mass: f32,
 }
 
-impl Particle {
+impl Body {
+    fn new(shape: Shape, position: Vec2, velocity: Vec2) -> Self {
+        Self { shape, position, velocity, mass: DENSITY * area(shape) }
+    }
+
     fn step(&mut self, accel: Vec2, dt: f32) {
         // Semi-implicit Euler: velocity first, then position.
         self.velocity += accel * dt;
         self.position += self.velocity * dt;
     }
 
-    /// Bounce off the edges of a (width x height) world. `None` bounds
-    /// (viewport not yet reported by the renderer) means no walls yet.
+    /// Bounce off the edges of a (width x height) world, using the
+    /// shape's footprint so a box rests ON the floor instead of
+    /// sinking through it. `None` bounds (viewport not yet reported by
+    /// the renderer) means no walls yet.
     fn bounce(&mut self, bounds: Option<(f32, f32)>) {
         let Some((w, h)) = bounds else { return };
+        let half = half_extents(self.shape);
 
-        if self.position.x < RADIUS {
-            self.position.x = RADIUS;
+        if self.position.x < half.x {
+            self.position.x = half.x;
             self.velocity.x = -self.velocity.x * RESTITUTION;
-        } else if self.position.x > w - RADIUS {
-            self.position.x = w - RADIUS;
+        } else if self.position.x > w - half.x {
+            self.position.x = w - half.x;
             self.velocity.x = -self.velocity.x * RESTITUTION;
         }
-        if self.position.y < RADIUS {
-            self.position.y = RADIUS;
+        if self.position.y < half.y {
+            self.position.y = half.y;
             self.velocity.y = -self.velocity.y * RESTITUTION;
-        } else if self.position.y > h - RADIUS {
-            self.position.y = h - RADIUS;
+        } else if self.position.y > h - half.y {
+            self.position.y = h - half.y;
             self.velocity.y = -self.velocity.y * RESTITUTION;
         }
+    }
+}
+
+/// Center-to-edge extent on each axis — a shape's footprint, which the
+/// world bounds need to know.
+fn half_extents(shape: Shape) -> Vec2 {
+    match shape {
+        Shape::Circle { radius } => Vec2::new(radius, radius),
+        Shape::Box { half_extents } => half_extents,
+    }
+}
+
+/// Area of a shape — the raw material of mass.
+fn area(shape: Shape) -> f32 {
+    match shape {
+        Shape::Circle { radius } => std::f32::consts::PI * radius * radius,
+        Shape::Box { half_extents } => 4.0 * half_extents.x * half_extents.y,
     }
 }
 
@@ -86,6 +124,88 @@ impl TimedForce {
     }
 }
 
+// ---------- Collisions ----------
+
+/// A touching pair of shapes: unit normal pointing from the first body
+/// to the second, and how deep they overlap.
+struct Contact {
+    normal: Vec2,
+    depth: f32,
+}
+
+/// Narrowphase for the two shapes the contract allows — three pair
+/// types, each short enough to read in one sitting. The normal always
+/// points from `a` to `b`.
+fn collide_pair(a: Shape, pa: Vec2, b: Shape, pb: Vec2) -> Option<Contact> {
+    match (a, b) {
+        (Shape::Circle { radius: ra }, Shape::Circle { radius: rb }) => {
+            let delta = pb - pa;
+            let radii = ra + rb;
+            let d2 = delta.length_squared();
+            if d2 >= radii * radii {
+                return None;
+            }
+            let d = d2.sqrt();
+            // Perfectly concentric (possible when a spawn lands inside
+            // another body): any axis will do — pick one and push apart.
+            let normal = if d > 1e-6 { delta / d } else { Vec2::X };
+            Some(Contact { normal, depth: radii - d })
+        }
+        (Shape::Circle { radius }, Shape::Box { half_extents }) => {
+            // The helper points box -> circle; the convention is a -> b.
+            let (n, depth) = circle_box(pa, radius, pb, half_extents)?;
+            Some(Contact { normal: -n, depth })
+        }
+        (Shape::Box { half_extents }, Shape::Circle { radius }) => {
+            let (n, depth) = circle_box(pb, radius, pa, half_extents)?;
+            Some(Contact { normal: n, depth })
+        }
+        (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
+            // Axis-aligned box-box: overlap on each axis; the shallower
+            // axis is the way out.
+            let ox = ha.x + hb.x - (pb.x - pa.x).abs();
+            let oy = ha.y + hb.y - (pb.y - pa.y).abs();
+            if ox <= 0.0 || oy <= 0.0 {
+                return None;
+            }
+            let (normal, depth) = if ox < oy {
+                (Vec2::new(if pb.x >= pa.x { 1.0 } else { -1.0 }, 0.0), ox)
+            } else {
+                (Vec2::new(0.0, if pb.y >= pa.y { 1.0 } else { -1.0 }), oy)
+            };
+            Some(Contact { normal, depth })
+        }
+    }
+}
+
+/// Closest-point test for circle-vs-box: normal FROM the box TO the
+/// circle, plus the overlap depth. If the circle's center is inside the
+/// box (a spawn that landed within one), the minimum translation is out
+/// through the nearest face.
+fn circle_box(circle_pos: Vec2, radius: f32, box_pos: Vec2, half: Vec2) -> Option<(Vec2, f32)> {
+    let rel = circle_pos - box_pos; // box center -> circle center
+    let closest = Vec2::new(rel.x.clamp(-half.x, half.x), rel.y.clamp(-half.y, half.y));
+    let delta = rel - closest; // closest point on the box -> circle center
+    let d2 = delta.length_squared();
+    if d2 > radius * radius {
+        return None;
+    }
+    if d2 > 1e-12 {
+        let d = d2.sqrt();
+        return Some((delta / d, radius - d));
+    }
+    // Center inside the box: exit through the nearest face.
+    let dx = half.x - rel.x.abs();
+    let dy = half.y - rel.y.abs();
+    if dx < dy {
+        let sx = if rel.x >= 0.0 { 1.0 } else { -1.0 };
+        Some((Vec2::new(sx, 0.0), dx + radius))
+    } else {
+        let sy = if rel.y >= 0.0 { 1.0 } else { -1.0 };
+        Some((Vec2::new(0.0, sy), dy + radius))
+    }
+}
+
 // ---------- The arena ----------
 
 /// One slot in the arena. A dead slot keeps its generation; recycling
@@ -94,7 +214,7 @@ impl TimedForce {
 struct Slot {
     generation: u32,
     alive: bool,
-    particle: Particle,
+    body: Body,
     force: TimedForce,
     /// Client-chosen correlation label, echoed verbatim in snapshots.
     /// The engine stores and copies it, never reads it.
@@ -115,18 +235,18 @@ impl World {
     /// Mint a handle: reuse a dead slot (bumping its generation) or
     /// append a new one. `token` is the client's correlation label for
     /// this request — stored only so snapshots can echo it back.
-    fn spawn(&mut self, particle: Particle, token: u32) -> EntityId {
+    fn spawn(&mut self, body: Body, token: u32) -> EntityId {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.alive {
                 slot.generation += 1;
                 slot.alive = true;
-                slot.particle = particle;
+                slot.body = body;
                 slot.force = TimedForce::inert();
                 slot.token = token;
                 return EntityId { index: index as u32, generation: slot.generation };
             }
         }
-        self.slots.push(Slot { generation: 0, alive: true, particle, force: TimedForce::inert(), token });
+        self.slots.push(Slot { generation: 0, alive: true, body, force: TimedForce::inert(), token });
         EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
     }
 
@@ -139,7 +259,8 @@ impl World {
             .filter(|s| s.alive && s.generation == id.generation)
     }
 
-    /// One fixed step for every live particle.
+    /// One fixed step for every live body: integrate, resolve contacts,
+    /// then walls — last, so the published state always respects bounds.
     fn step(&mut self, dt: f32, gravity: Vec2, bounds: Option<(f32, f32)>) {
         for slot in self.slots.iter_mut() {
             if !slot.alive {
@@ -147,11 +268,64 @@ impl World {
             }
             let mut accel = gravity;
             if slot.force.active() {
-                accel += slot.force.acceleration(slot.particle.mass);
+                accel += slot.force.acceleration(slot.body.mass);
                 slot.force.elapsed += dt;
             }
-            slot.particle.step(accel, dt);
-            slot.particle.bounce(bounds);
+            slot.body.step(accel, dt);
+        }
+        self.collide();
+        for slot in self.slots.iter_mut() {
+            if slot.alive {
+                slot.body.bounce(bounds);
+            }
+        }
+    }
+
+    /// Resolve contacts between every pair of live bodies. O(n²) over
+    /// slots — honest at the handful-of-bodies scale this demo lives at;
+    /// a spatial hash is the obvious upgrade when that stops being true.
+    /// One impulse pass per tick, no warm starting: piles will be a
+    /// little soft, the trade for keeping the solver readable.
+    fn collide(&mut self) {
+        let n = self.slots.len();
+        for i in 0..n {
+            if !self.slots[i].alive {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if !self.slots[j].alive {
+                    continue;
+                }
+                // Bodies are Copy: work on copies, write back on a hit.
+                let mut a = self.slots[i].body;
+                let mut b = self.slots[j].body;
+                let Some(contact) = collide_pair(a.shape, a.position, b.shape, b.position) else {
+                    continue;
+                };
+
+                // Impulse along the normal — skipped when already
+                // separating — split by inverse mass, so heavier bodies
+                // give way less.
+                let inv_a = 1.0 / a.mass;
+                let inv_b = 1.0 / b.mass;
+                let closing = (b.velocity - a.velocity).dot(contact.normal);
+                if closing < 0.0 {
+                    let impulse = contact.normal * (-(1.0 + RESTITUTION) * closing / (inv_a + inv_b));
+                    a.velocity -= impulse * inv_a;
+                    b.velocity += impulse * inv_b;
+                }
+
+                // Positional correction: push out of the overlap, split
+                // by inverse mass, ignoring the slop so resting contacts
+                // settle instead of jittering.
+                let shift = contact.normal
+                    * ((contact.depth - PENETRATION_SLOP).max(0.0) * CORRECTION_PERCENT / (inv_a + inv_b));
+                a.position -= shift * inv_a;
+                b.position += shift * inv_b;
+
+                self.slots[i].body = a;
+                self.slots[j].body = b;
+            }
         }
     }
 
@@ -166,8 +340,9 @@ impl World {
                 .filter(|(_, s)| s.alive)
                 .map(|(index, s)| EntitySnapshot {
                     id: EntityId { index: index as u32, generation: s.generation },
-                    position: s.particle.position,
-                    velocity: s.particle.velocity,
+                    shape: s.body.shape,
+                    position: s.body.position,
+                    velocity: s.body.velocity,
                     force_active: s.force.active(),
                     force_dir: s.force.direction.normalize_or_zero(),
                     force_mag: s.force.magnitude,
@@ -197,11 +372,12 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             // 1. Drain commands from the renderer (no blocking — try_recv)
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    Command::Spawn { position, velocity, token } => {
+                    Command::Spawn { position, velocity, shape, token } => {
                         // The engine mints the handle; it surfaces in the
                         // next snapshot — there is no reply channel. The
                         // token is echoed back on the entity, never read.
-                        world.spawn(Particle { position, velocity, mass: 1.0 }, token);
+                        // Mass is the engine's call, derived from shape.
+                        world.spawn(Body::new(shape, position, velocity), token);
                     }
                     Command::ApplyForce { entity, direction, magnitude, duration } => {
                         // Relight this entity's force. A stale or unknown
@@ -215,7 +391,7 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                 }
             }
 
-            // 2. One fixed step for every live particle
+            // 2. One fixed step for every live body
             world.step(dt, gravity, bounds);
 
             // 3. Publish snapshot. try_send on a capacity-1 channel is

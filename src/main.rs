@@ -1,6 +1,7 @@
 // HelloPhysics — a "hello, world" 2D physics engine in Rust.
 //
-// One particle, gravity, and a timed force vector, rendered with macroquad.
+// Shaped bodies under gravity, with timed force vectors and collisions,
+// rendered with macroquad.
 // The engine and the renderer live in separate modules and run on separate
 // threads; they only ever talk through the messages in `messages.rs` —
 // commands in, snapshots out, no shared mutable state, no locks.
@@ -8,9 +9,9 @@
 // This file only wires everything together: create the channels, start the
 // physics thread, run the renderer, then shut down cleanly.
 //
-// Cmd+click spawns particles (the first becomes the one you control);
-// TAB / Shift+TAB cycle control, and holding the mouse thrusts toward
-// the cursor.
+// Cmd+click spawns a circle, Cmd+Shift+click a box (the first becomes the
+// one you control); TAB / Shift+TAB cycle control, and holding the mouse
+// thrusts toward the cursor.
 
 mod engine;
 mod input;

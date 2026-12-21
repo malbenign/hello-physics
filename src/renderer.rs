@@ -11,9 +11,9 @@
 //! borrows the latest snapshot each frame and returns the controlled
 //! handle, which this module colors by.
 
-use crate::engine::{RADIUS, TICK};
+use crate::engine::TICK;
 use crate::input::Input;
-use crate::messages::{Command, Snapshot};
+use crate::messages::{Command, Shape, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -131,23 +131,34 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                     let f_tip = pos + e.force_dir * e.force_mag / 10.0;
                     draw_line(pos.x, pos.y, f_tip.x, f_tip.y, 3.0, RED);
                 }
-                // The controlled particle stands out; the rest recede.
+                // The controlled body stands out; the rest recede.
                 // Control is renderer-side knowledge derived in
                 // `crate::input` — the engine snapshot stays policy-free.
                 let color = if Some(e.id) == controlled { SKYBLUE } else { LIGHTGRAY };
-                draw_circle(pos.x, pos.y, RADIUS, color);
+                // Draw what the engine simulated: the shape rides in the
+                // snapshot, so picture and physics can't drift apart.
+                match e.shape {
+                    Shape::Circle { radius } => draw_circle(pos.x, pos.y, radius, color),
+                    Shape::Box { half_extents } => draw_rectangle(
+                        pos.x - half_extents.x,
+                        pos.y - half_extents.y,
+                        2.0 * half_extents.x,
+                        2.0 * half_extents.y,
+                        color,
+                    ),
+                }
             }
 
-            // The world starts empty (no founding particle): say so.
+            // The world starts empty (no founding body): say so.
             if b.snap.entities.is_empty() {
-                draw_text("the world is empty: Cmd+click to spawn a particle", 10.0, 20.0, 20.0, WHITE);
+                draw_text("the world is empty: Cmd+click for a circle, Cmd+Shift+click for a box", 10.0, 20.0, 20.0, WHITE);
             }
         } else {
             draw_text("waiting for first snapshot...", 10.0, 20.0, 20.0, WHITE);
         }
 
         draw_text(
-            "CMD+CLICK: spawn   TAB / SHIFT+TAB: cycle control   HOLD: thrust toward cursor",
+            "CMD+CLICK: circle   CMD+SHIFT+CLICK: box   TAB / SHIFT+TAB: cycle   HOLD: thrust",
             10.0, 45.0, 20.0, GRAY,
         );
 
