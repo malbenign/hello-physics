@@ -69,6 +69,25 @@ pub enum Command {
     /// back on the new entity's snapshot so the client can tell which
     /// entity its request produced; the engine never interprets it.
     Spawn { position: Vec2, velocity: Vec2, shape: Shape, token: u32 },
+    /// Update one or more attributes of an existing entity. Every field
+    /// is optional — the engine applies only what is present, so this is
+    /// the general "reshape / retune a body" channel: shape today, other
+    /// attributes tomorrow, without new command variants.
+    ///
+    /// An `entity` handle that is stale, dead, or unknown is silently
+    /// dropped, exactly like every other command.
+    Update {
+        entity: EntityId,
+        /// New geometry; mass is re-derived from it (same derivation as
+        /// `Spawn`). `None` leaves the shape untouched.
+        shape: Option<Shape>,
+        /// When `Some(true)`, the body is IMMovable: infinite mass, so it
+        /// neither falls under gravity nor yields to contacts — but it
+        /// still pushes OTHER bodies aside. `Some(false)` releases it back
+        /// into the simulation. `None` leaves the flag untouched. Used for
+        /// hold-to-grow: pinned while held, released on release.
+        immovable: Option<bool>,
+    },
     /// Relight the timed force on ONE entity, along `direction` (not
     /// necessarily normalized). An `entity` handle that is stale, dead,
     /// or unknown is silently dropped by the engine.

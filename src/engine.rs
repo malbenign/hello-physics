@@ -44,11 +44,28 @@ struct Body {
     position: Vec2,
     velocity: Vec2,
     mass: f32,
+    /// Immovable bodies have infinite mass: they ignore gravity and never
+    /// yield to contacts, but still push OTHER bodies aside. Set by the
+    /// client (hold-to-grow pins the body while held).
+    immovable: bool,
 }
 
 impl Body {
     fn new(shape: Shape, position: Vec2, velocity: Vec2) -> Self {
-        Self { shape, position, velocity, mass: DENSITY * area(shape) }
+        Self { shape, position, velocity, mass: DENSITY * area(shape), immovable: false }
+    }
+
+    /// Inverse mass: `0.0` for an immovable body (infinite mass), else
+    /// `1 / mass`. The collision solver splits impulses and positional
+    /// correction by this, so a zero here means "never moves, but still
+    /// pushes the other body" — immovability falls out of the existing
+    /// math with no special cases.
+    fn inv_mass(&self) -> f32 {
+        if self.immovable {
+            0.0
+        } else {
+            1.0 / self.mass
+        }
     }
 
     fn step(&mut self, accel: Vec2, dt: f32) {
@@ -266,6 +283,12 @@ impl World {
             if !slot.alive {
                 continue;
             }
+            // Immovable bodies ignore gravity and forces — they hold their
+            // place. They still participate in collisions below (their
+            // inv_mass of 0 makes them push others without yielding).
+            if slot.body.immovable {
+                continue;
+            }
             let mut accel = gravity;
             if slot.force.active() {
                 accel += slot.force.acceleration(slot.body.mass);
@@ -275,7 +298,9 @@ impl World {
         }
         self.collide();
         for slot in self.slots.iter_mut() {
-            if slot.alive {
+            // Walls clamp moving bodies; an immovable body never moves, so
+            // there is nothing to clamp.
+            if slot.alive && !slot.body.immovable {
                 slot.body.bounce(bounds);
             }
         }
@@ -305,9 +330,11 @@ impl World {
 
                 // Impulse along the normal — skipped when already
                 // separating — split by inverse mass, so heavier bodies
-                // give way less.
-                let inv_a = 1.0 / a.mass;
-                let inv_b = 1.0 / b.mass;
+                // give way less. An immovable body has inv_mass 0, so it
+                // never yields while the other body absorbs the full
+                // response (it still gets pushed aside).
+                let inv_a = a.inv_mass();
+                let inv_b = b.inv_mass();
                 let closing = (b.velocity - a.velocity).dot(contact.normal);
                 if closing < 0.0 {
                     let impulse = contact.normal * (-(1.0 + RESTITUTION) * closing / (inv_a + inv_b));
@@ -378,6 +405,21 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                         // token is echoed back on the entity, never read.
                         // Mass is the engine's call, derived from shape.
                         world.spawn(Body::new(shape, position, velocity), token);
+                    }
+                    Command::Update { entity, shape, immovable } => {
+                        // Apply whichever attributes are present: shape
+                        // (mass re-derived through the same rule as
+                        // `Body::new`) and/or the immovable flag. A stale
+                        // or unknown handle is dropped, like any command.
+                        if let Some(slot) = world.resolve(entity) {
+                            if let Some(new_shape) = shape {
+                                slot.body.shape = new_shape;
+                                slot.body.mass = DENSITY * area(new_shape);
+                            }
+                            if let Some(pin) = immovable {
+                                slot.body.immovable = pin;
+                            }
+                        }
                     }
                     Command::ApplyForce { entity, direction, magnitude, duration } => {
                         // Relight this entity's force. A stale or unknown
