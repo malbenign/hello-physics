@@ -96,6 +96,9 @@ struct Slot {
     alive: bool,
     particle: Particle,
     force: TimedForce,
+    /// Client-chosen correlation label, echoed verbatim in snapshots.
+    /// The engine stores and copies it, never reads it.
+    token: u32,
 }
 
 /// The world: an arena of slots, owned exclusively by the physics thread.
@@ -110,18 +113,20 @@ impl World {
     }
 
     /// Mint a handle: reuse a dead slot (bumping its generation) or
-    /// append a new one.
-    fn spawn(&mut self, particle: Particle) -> EntityId {
+    /// append a new one. `token` is the client's correlation label for
+    /// this request — stored only so snapshots can echo it back.
+    fn spawn(&mut self, particle: Particle, token: u32) -> EntityId {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.alive {
                 slot.generation += 1;
                 slot.alive = true;
                 slot.particle = particle;
                 slot.force = TimedForce::inert();
+                slot.token = token;
                 return EntityId { index: index as u32, generation: slot.generation };
             }
         }
-        self.slots.push(Slot { generation: 0, alive: true, particle, force: TimedForce::inert() });
+        self.slots.push(Slot { generation: 0, alive: true, particle, force: TimedForce::inert(), token });
         EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
     }
 
@@ -166,6 +171,7 @@ impl World {
                     force_active: s.force.active(),
                     force_dir: s.force.direction.normalize_or_zero(),
                     force_mag: s.force.magnitude,
+                    token: s.token,
                 })
                 .collect(),
         }
@@ -191,10 +197,11 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             // 1. Drain commands from the renderer (no blocking — try_recv)
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    Command::Spawn { position, velocity } => {
+                    Command::Spawn { position, velocity, token } => {
                         // The engine mints the handle; it surfaces in the
-                        // next snapshot — there is no reply channel.
-                        world.spawn(Particle { position, velocity, mass: 1.0 });
+                        // next snapshot — there is no reply channel. The
+                        // token is echoed back on the entity, never read.
+                        world.spawn(Particle { position, velocity, mass: 1.0 }, token);
                     }
                     Command::ApplyForce { entity, direction, magnitude, duration } => {
                         // Relight this entity's force. A stale or unknown

@@ -27,6 +27,11 @@ pub struct EntitySnapshot {
     pub force_active: bool,
     pub force_dir: Vec2, // normalized direction of the force, for the arrow
     pub force_mag: f32,
+    /// The client-chosen correlation label of the `Spawn` that created
+    /// this entity, echoed back verbatim. The engine copies it, never
+    /// reads it: it lets the renderer match "my request" to "your
+    /// entity". NOT an address — commands are sent by `id`.
+    pub token: u32,
 }
 
 /// The whole world, published engine -> renderer every tick. Full state,
@@ -41,8 +46,11 @@ pub struct Snapshot {
 pub enum Command {
     /// Create a particle. The engine mints its `EntityId`; the handle
     /// arrives in the next snapshot's entity list — there is no reply
-    /// channel, and one tick of latency is expected.
-    Spawn { position: Vec2, velocity: Vec2 },
+    /// channel, and one tick of latency is expected. `token` is a
+    /// client-chosen correlation id, echoed back on the new entity's
+    /// snapshot so the client can tell which entity its request
+    /// produced; the engine never interprets it.
+    Spawn { position: Vec2, velocity: Vec2, token: u32 },
     /// Relight the timed force on ONE entity, along `direction` (not
     /// necessarily normalized). An `entity` handle that is stale, dead,
     /// or unknown is silently dropped by the engine.
