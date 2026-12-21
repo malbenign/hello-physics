@@ -254,18 +254,33 @@ impl Input {
         // Hold left click with no spawn modifier, toward the cursor.
         // Fire-and-forget: if the handle went stale, the engine drops it.
         if left_held && !cmd_held {
-            if let Some(id) = self.controlled {
-                if let Some(e) = ordered.iter().find(|e| e.id == id) {
-                    let (mx, my) = mouse_position();
-                    let dir = Vec2::new(mx, my) - e.position;
-                    if dir.length_squared() > 1e-6 {
-                        let _ = cmd_tx.send(Command::ApplyForce {
-                            entity: id,
-                            direction: dir,
-                            magnitude: dir.length() * 4.0,
-                            duration: 0.1,
-                        });
-                    }
+            let Some(id) = self.controlled else {
+                return self.controlled;
+            };
+            if let Some(e) = ordered.iter().find(|e| e.id == id) {
+                let (mx, my) = mouse_position();
+                let dir = Vec2::new(mx, my) - e.position;
+                let distance = dir.length();
+                if distance > 1e-6 {
+                    // Rubber band: a Hooke's-law term plus a cubic term that
+                    // stiffens as the band stretches far, so it pulls harder
+                    // the further the cursor gets.
+                    //
+                    // Tuned so the band can (slowly) lift the heaviest body
+                    // (a 40px box, mass 64) from ~300px out: that needs a
+                    // force of mass x gravity = 25,600, and these constants
+                    // give ~25,800 at 300px. The margin is deliberately thin
+                    // — a heavier pull just makes light bodies rocket.
+                    let linear_component = distance * 5.0;
+                    let cubic_component = distance.powi(3) * 0.0009;
+                    let magnitude = linear_component + cubic_component;
+
+                    let _ = cmd_tx.send(Command::ApplyForce {
+                        entity: id,
+                        direction: dir,
+                        magnitude,
+                        duration: 0.1,
+                    });
                 }
             }
         }

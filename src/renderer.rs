@@ -133,10 +133,20 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 let v_tip = pos + e.velocity * 0.3;
                 draw_line(pos.x, pos.y, v_tip.x, v_tip.y, 2.0, GREEN);
 
-                // Force arrow while it's active
+                // Force band while it's active — drawn from the body to the
+                // cursor so the line reads as the band being stretched.
                 if e.force_active {
-                    let f_tip = pos + e.force_dir * e.force_mag / 10.0;
-                    draw_line(pos.x, pos.y, f_tip.x, f_tip.y, 3.0, RED);
+                    let (mx, my) = mouse_position();
+                    let target = Vec2::new(mx, my);
+                    let distance = (target - pos).length();
+
+                    // Thin sharply as it stretches: 5.0 at rest down to 0.8 by
+                    // 500px. The spread is deliberately wide and concentrated in
+                    // the range the cursor actually travels, so the slack-vs-taut
+                    // difference is obvious at a glance rather than a subtle drift.
+                    let thickness = (5.0 - 4.2 * (distance / 500.0)).clamp(0.8, 5.0);
+
+                    draw_line(pos.x, pos.y, target.x, target.y, thickness, RED);
                 }
                 // The controlled body stands out; the rest recede.
                 // Control is renderer-side knowledge derived in

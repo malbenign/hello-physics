@@ -371,8 +371,6 @@ impl World {
                     position: s.body.position,
                     velocity: s.body.velocity,
                     force_active: s.force.active(),
-                    force_dir: s.force.direction.normalize_or_zero(),
-                    force_mag: s.force.magnitude,
                     token: s.token,
                 })
                 .collect(),

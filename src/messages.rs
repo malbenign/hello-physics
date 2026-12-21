@@ -42,9 +42,10 @@ pub struct EntitySnapshot {
     pub shape: Shape,
     pub position: Vec2,
     pub velocity: Vec2,
+    /// Whether a timed force is currently acting on this body. The
+    /// renderer draws the band toward the cursor itself, so it needs only
+    /// this flag, not the force's direction or magnitude.
     pub force_active: bool,
-    pub force_dir: Vec2, // normalized direction of the force, for the arrow
-    pub force_mag: f32,
     /// The client-chosen correlation label of the `Spawn` that created
     /// this entity, echoed back verbatim. The engine copies it, never
     /// reads it: it lets the renderer match "my request" to "your
