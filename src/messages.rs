@@ -13,6 +13,7 @@ pub struct Snapshot {
     pub velocity: Vec2,
     pub force_active: bool,
     pub force_dir: Vec2, // normalized direction of the force, for the arrow
+    pub force_mag: f32,
 }
 
 /// Commands sent renderer -> engine.

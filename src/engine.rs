@@ -23,9 +23,8 @@ const RESTITUTION: f32 = 0.3;
 
 /// Default relight parameters, shared with the renderer so SPACE
 /// reproduces the original burn.
-pub const DEFAULT_DIRECTION: Vec2 = Vec2::new(1.0, -1.0);
+pub const DEFAULT_DIRECTION: Vec2 = Vec2::new(0.0, 0.0);
 pub const DEFAULT_MAGNITUDE: f32 = 800.0;
-pub const DEFAULT_DURATION: f32 = 1.5;
 
 // ---------- Simulation ----------
 
@@ -96,14 +95,14 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
         let gravity = Vec2::new(0.0, 400.0); // screen Y grows downward
 
         let mut particle = Particle {
-            position: Vec2::new(100.0, 300.0),
-            velocity: Vec2::new(200.0, -50.0),
+            position: Vec2::new(0.0, 0.0),
+            velocity: Vec2::new(0.0, 0.0),
             mass: 1.0,
         };
         let mut force = TimedForce {
             direction: DEFAULT_DIRECTION,
             magnitude: DEFAULT_MAGNITUDE,
-            duration: DEFAULT_DURATION,
+            duration: 0.0,
             elapsed: 0.0,
         };
         let mut bounds: Option<(f32, f32)> = None; // until the renderer reports
@@ -142,6 +141,7 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                 velocity: particle.velocity,
                 force_active: force.active(),
                 force_dir: force.direction.normalize_or_zero(),
+                force_mag: force.magnitude,
             });
 
             // 4. Pace to 60 Hz

@@ -6,7 +6,7 @@
 //! detection, and keeping the engine's world bounds in sync with the
 //! window size.
 
-use crate::engine::{DEFAULT_DIRECTION, DEFAULT_DURATION, DEFAULT_MAGNITUDE, RADIUS, TICK};
+use crate::engine::{RADIUS, TICK};
 use crate::messages::{Command, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
@@ -99,7 +99,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
             // Force arrow while it's active
             if b.snap.force_active {
-                let f_tip = pos + b.snap.force_dir * 40.0;
+                let f_tip = pos + b.snap.force_dir * b.snap.force_mag / 10.0;
                 draw_line(pos.x, pos.y, f_tip.x, f_tip.y, 3.0, RED);
             }
             draw_circle(pos.x, pos.y, RADIUS, SKYBLUE);
@@ -111,14 +111,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
         // Fire-and-forget: renderer tells physics to do something,
         // then keeps rendering without waiting for a reply.
-        if is_key_pressed(KeyCode::Space) {
-            let _ = cmd_tx.send(Command::ReThrust {
-                direction: DEFAULT_DIRECTION,
-                magnitude: DEFAULT_MAGNITUDE,
-                duration: DEFAULT_DURATION,
-            });
-        }
-        if is_mouse_button_pressed(MouseButton::Left) {
+        if is_mouse_button_down(MouseButton::Left) {
             // Custom vector: thrust toward wherever the cursor is.
             if let Some(b) = latest {
                 let (mx, my) = mouse_position();
@@ -126,8 +119,8 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 if dir.length_squared() > 1e-6 {
                     let _ = cmd_tx.send(Command::ReThrust {
                         direction: dir,
-                        magnitude: DEFAULT_MAGNITUDE,
-                        duration: DEFAULT_DURATION,
+                        magnitude: dir.length() * 4.0,
+                        duration: 0.1,
                     });
                 }
             }
