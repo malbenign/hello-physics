@@ -6,7 +6,7 @@
 //! detection, and keeping the engine's world bounds in sync with the
 //! window size.
 
-use crate::engine::{RADIUS, TICK};
+use crate::engine::{DEFAULT_DIRECTION, DEFAULT_DURATION, DEFAULT_MAGNITUDE, RADIUS, TICK};
 use crate::messages::{Command, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
@@ -107,12 +107,30 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             draw_text("waiting for first snapshot...", 10.0, 20.0, 20.0, WHITE);
         }
 
-        draw_text("SPACE = relight thrust", 10.0, 45.0, 20.0, GRAY);
+        draw_text("SPACE / LEFT CLICK = thrust", 10.0, 45.0, 20.0, GRAY);
 
+        // Fire-and-forget: renderer tells physics to do something,
+        // then keeps rendering without waiting for a reply.
         if is_key_pressed(KeyCode::Space) {
-            // Fire-and-forget: renderer tells physics to do something,
-            // then keeps rendering without waiting for a reply.
-            let _ = cmd_tx.send(Command::ReThrust);
+            let _ = cmd_tx.send(Command::ReThrust {
+                direction: DEFAULT_DIRECTION,
+                magnitude: DEFAULT_MAGNITUDE,
+                duration: DEFAULT_DURATION,
+            });
+        }
+        if is_mouse_button_pressed(MouseButton::Left) {
+            // Custom vector: thrust toward wherever the cursor is.
+            if let Some(b) = latest {
+                let (mx, my) = mouse_position();
+                let dir = Vec2::new(mx, my) - b.snap.position;
+                if dir.length_squared() > 1e-6 {
+                    let _ = cmd_tx.send(Command::ReThrust {
+                        direction: dir,
+                        magnitude: DEFAULT_MAGNITUDE,
+                        duration: DEFAULT_DURATION,
+                    });
+                }
+            }
         }
 
         if is_quit_requested() {

@@ -21,6 +21,12 @@ pub const RADIUS: f32 = 5.0;
 /// Fraction of speed kept when bouncing.
 const RESTITUTION: f32 = 0.3;
 
+/// Default relight parameters, shared with the renderer so SPACE
+/// reproduces the original burn.
+pub const DEFAULT_DIRECTION: Vec2 = Vec2::new(1.0, -1.0);
+pub const DEFAULT_MAGNITUDE: f32 = 800.0;
+pub const DEFAULT_DURATION: f32 = 1.5;
+
 // ---------- Simulation ----------
 
 #[derive(Clone, Copy)]
@@ -95,9 +101,9 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             mass: 1.0,
         };
         let mut force = TimedForce {
-            direction: Vec2::new(1.0, -1.0),
-            magnitude: 800.0,
-            duration: 1.5,
+            direction: DEFAULT_DIRECTION,
+            magnitude: DEFAULT_MAGNITUDE,
+            duration: DEFAULT_DURATION,
             elapsed: 0.0,
         };
         let mut bounds: Option<(f32, f32)> = None; // until the renderer reports
@@ -107,7 +113,13 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             // 1. Drain commands from the renderer (no blocking — try_recv)
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    Command::ReThrust => force.elapsed = 0.0, // relight
+                    Command::ReThrust { direction, magnitude, duration } => {
+                        // Relight along the requested vector
+                        force.direction = direction;
+                        force.magnitude = magnitude;
+                        force.duration = duration;
+                        force.elapsed = 0.0;
+                    }
                     Command::Viewport { width, height } => bounds = Some((width, height)),
                     Command::Quit => return,
                 }

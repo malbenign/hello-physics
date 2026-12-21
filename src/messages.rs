@@ -17,8 +17,10 @@ pub struct Snapshot {
 
 /// Commands sent renderer -> engine.
 pub enum Command {
-    /// SPACE: relight the timed force.
-    ReThrust,
+    /// Relight the timed force along `direction` (not necessarily
+    /// normalized). SPACE sends the default vector; a mouse click aims
+    /// at the cursor.
+    ReThrust { direction: Vec2, magnitude: f32, duration: f32 },
     /// Window size, so the simulation knows its world bounds.
     Viewport { width: f32, height: f32 },
     /// Window closing: shut the physics thread down.
