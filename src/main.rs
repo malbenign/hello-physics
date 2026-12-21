@@ -8,9 +8,12 @@
 // This file only wires everything together: create the channels, start the
 // physics thread, run the renderer, then shut down cleanly.
 //
-// Press SPACE to relight the thrust.
+// Cmd+click spawns particles (the first becomes the one you control);
+// TAB / Shift+TAB cycle control, and holding the mouse thrusts toward
+// the cursor.
 
 mod engine;
+mod input;
 mod messages;
 mod renderer;
 

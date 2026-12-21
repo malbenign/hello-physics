@@ -3,10 +3,16 @@
 //! Runs on the main thread (macroquad needs it for the window/OpenGL
 //! context). Consumes `Snapshot`s from the engine, interpolates between the
 //! last two, and draws. Owns everything window-related: focus, quit
-//! detection, and keeping the engine's world bounds in sync with the
-//! window size.
+//! detection, keeping the engine's world bounds in sync with the window
+//! size, and the snapshot history.
+//!
+//! Input sampling lives in [`crate::input`] — same thread (the window
+//! pumps input events here), own state machine, no copy of the world: it
+//! borrows the latest snapshot each frame and returns the controlled
+//! handle, which this module colors by.
 
 use crate::engine::{RADIUS, TICK};
+use crate::input::Input;
 use crate::messages::{Command, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
@@ -57,26 +63,9 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
     let mut last_w = 0.0;
     let mut last_h = 0.0;
 
-    // --- Spawn state ---------------------------------------------------------
-    //
-    // Two kinds of state, and the difference between them is the whole game:
-    //
-    //   * command-time (`next_token`, `controlled_token`) — mutated
-    //     SYNCHRONOUSLY when input fires. This is what enforces "the
-    //     controlled particle spawns only once": the flag is set at SEND
-    //     time, because observation lags a tick behind — a fast double
-    //     Ctrl+click would otherwise pass the check twice.
-    //   * observation-time (`controlled`, derived each frame below) —
-    //     "which entity IS it, per the latest snapshot". Not stored: if
-    //     the entity vanishes (dies, or its slot is recycled), the token
-    //     stops matching and `controlled` becomes None by itself.
-    //     Self-healing — no death handling needed.
-    //
-    // The token is a CORRELATION id, not an address: the engine copies it
-    // back verbatim so we can tell which entity our Ctrl+click produced.
-    // Commands still address entities by `EntityId`, minted by the engine.
-    let mut next_token: u32 = 0;
-    let mut controlled_token: Option<u32> = None; // set once, never cleared
+    // Input sampling owns the command-time state (token counter,
+    // once-per-session flag, modifier routing) — see `crate::input`.
+    let mut input = Input::new();
 
     loop {
         // Keep the physics world in sync with the window size.
@@ -98,18 +87,11 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             });
         }
 
-        // Derive the controlled handle from OBSERVATION: the entity whose
-        // echoed token matches the one we requested. None until the engine
-        // publishes it — and None forever after it disappears, because the
-        // token dies with the entity. (Once per session, by design: the
-        // controlled particle can only be spawned once.)
-        let controlled = match controlled_token {
-            Some(t) => latest
-                .as_ref()
-                .and_then(|b| b.snap.entities.iter().find(|e| e.token == t))
-                .map(|e| e.id),
-            None => None,
-        };
+        // Sample input for this frame: it BORROWS the latest observation,
+        // sends whatever Spawn/ApplyForce commands the clicks produced,
+        // cycles the control anchor on TAB, and hands back the controlled
+        // handle — the same handle the draw loop colors by below.
+        let controlled = input.update(cmd_tx, latest.as_ref().map(|s| &s.snap));
 
         clear_background(Color::new(0.1, 0.1, 0.15, 1.0));
 
@@ -150,77 +132,24 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                     draw_line(pos.x, pos.y, f_tip.x, f_tip.y, 3.0, RED);
                 }
                 // The controlled particle stands out; the rest recede.
-                // Control is renderer-side knowledge (the token correlation
-                // above), so the visual distinction lives here too — the
-                // engine snapshot stays policy-free.
+                // Control is renderer-side knowledge derived in
+                // `crate::input` — the engine snapshot stays policy-free.
                 let color = if Some(e.id) == controlled { SKYBLUE } else { LIGHTGRAY };
                 draw_circle(pos.x, pos.y, RADIUS, color);
             }
 
             // The world starts empty (no founding particle): say so.
             if b.snap.entities.is_empty() {
-                draw_text("the world is empty: Ctrl+click to spawn your particle", 10.0, 20.0, 20.0, WHITE);
+                draw_text("the world is empty: Cmd+click to spawn a particle", 10.0, 20.0, 20.0, WHITE);
             }
         } else {
             draw_text("waiting for first snapshot...", 10.0, 20.0, 20.0, WHITE);
         }
 
         draw_text(
-            "CTRL+CLICK: your particle (once)   CMD+CLICK: more   HOLD: thrust toward cursor",
+            "CMD+CLICK: spawn   TAB / SHIFT+TAB: cycle control   HOLD: thrust toward cursor",
             10.0, 45.0, 20.0, GRAY,
         );
-
-        // --- Input -----------------------------------------------------------
-        //
-        // Edge-triggered clicks are COMMANDS (one per click); the held
-        // button is thrust (continuous). Modifier routing keeps them from
-        // overlapping: a spawn click never also fires thrust.
-
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let (mx, my) = mouse_position();
-            let position = Vec2::new(mx, my);
-            let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
-            let ctrl_held = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-            if cmd_held {
-                // Spawn an uncontrolled particle. Fire-and-forget: nobody
-                // needs to correlate it, so the token is just a unique label.
-                let _ = cmd_tx.send(Command::Spawn { position, velocity: Vec2::ZERO, token: next_token });
-                next_token += 1;
-            } else if ctrl_held && controlled_token.is_none() {
-                // Spawn THE controlled particle — once per session. The
-                // guard reads command-time state set at SEND time, so a
-                // second Ctrl+click before any snapshot arrives is dropped.
-                let _ = cmd_tx.send(Command::Spawn { position, velocity: Vec2::ZERO, token: next_token });
-                controlled_token = Some(next_token);
-                next_token += 1;
-            }
-        }
-
-        // Thrust: hold left click with NO modifier, toward the cursor.
-        // Fire-and-forget: if our handle has gone stale (entity died or
-        // was recycled), the engine resolves it to nothing and drops the
-        // command.
-        if is_mouse_button_down(MouseButton::Left)
-            && !is_key_down(KeyCode::LeftSuper)
-            && !is_key_down(KeyCode::RightSuper)
-            && !is_key_down(KeyCode::LeftControl)
-            && !is_key_down(KeyCode::RightControl)
-        {
-            if let (Some(id), Some(b)) = (controlled, latest.as_ref()) {
-                if let Some(e) = b.snap.entities.iter().find(|e| e.id == id) {
-                    let (mx, my) = mouse_position();
-                    let dir = Vec2::new(mx, my) - e.position;
-                    if dir.length_squared() > 1e-6 {
-                        let _ = cmd_tx.send(Command::ApplyForce {
-                            entity: id,
-                            direction: dir,
-                            magnitude: dir.length() * 4.0,
-                            duration: 0.1,
-                        });
-                    }
-                }
-            }
-        }
 
         if is_quit_requested() {
             break;
