@@ -1,10 +1,12 @@
 //! The simulation side ("the engine").
 //!
 //! Owns all physics state and runs on its own thread at a fixed 60 Hz tick.
-//! `Particle` and `TimedForce` are deliberately private to this module:
+//! Particles live in a generational arena (`World`); the renderer addresses
+//! them only by the `EntityId` names published in snapshots. `Particle`,
+//! `TimedForce` and the arena are deliberately private to this module:
 //! nothing outside can touch the simulation except through `messages`.
 
-use crate::messages::{Command, Snapshot};
+use crate::messages::{Command, EntityId, EntitySnapshot, Snapshot};
 use macroquad::math::Vec2;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -20,11 +22,6 @@ pub const RADIUS: f32 = 5.0;
 
 /// Fraction of speed kept when bouncing.
 const RESTITUTION: f32 = 0.3;
-
-/// Default relight parameters, shared with the renderer so SPACE
-/// reproduces the original burn.
-pub const DEFAULT_DIRECTION: Vec2 = Vec2::new(0.0, 0.0);
-pub const DEFAULT_MAGNITUDE: f32 = 800.0;
 
 // ---------- Simulation ----------
 
@@ -82,29 +79,111 @@ impl TimedForce {
     fn acceleration(&self, mass: f32) -> Vec2 {
         self.direction.normalize_or_zero() * (self.magnitude / mass)
     }
+
+    /// A force that will never fire. Fresh slots start inert.
+    fn inert() -> Self {
+        Self { direction: Vec2::ZERO, magnitude: 0.0, duration: 0.0, elapsed: 0.0 }
+    }
+}
+
+// ---------- The arena ----------
+
+/// One slot in the arena. A dead slot keeps its generation; recycling
+/// bumps it, which is what makes stale `EntityId`s fail to resolve
+/// instead of hitting the slot's new occupant.
+struct Slot {
+    generation: u32,
+    alive: bool,
+    particle: Particle,
+    force: TimedForce,
+}
+
+/// The world: an arena of slots, owned exclusively by the physics thread.
+/// Outside observers only ever see `EntityId` names and `Snapshot`s.
+struct World {
+    slots: Vec<Slot>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// Mint a handle: reuse a dead slot (bumping its generation) or
+    /// append a new one.
+    fn spawn(&mut self, particle: Particle) -> EntityId {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if !slot.alive {
+                slot.generation += 1;
+                slot.alive = true;
+                slot.particle = particle;
+                slot.force = TimedForce::inert();
+                return EntityId { index: index as u32, generation: slot.generation };
+            }
+        }
+        self.slots.push(Slot { generation: 0, alive: true, particle, force: TimedForce::inert() });
+        EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
+    }
+
+    /// Resolve a handle against authoritative state. Stale, recycled, or
+    /// unknown handles resolve to `None` — commands addressed to them are
+    /// dropped, exactly like dropped snapshots.
+    fn resolve(&mut self, id: EntityId) -> Option<&mut Slot> {
+        self.slots
+            .get_mut(id.index as usize)
+            .filter(|s| s.alive && s.generation == id.generation)
+    }
+
+    /// One fixed step for every live particle.
+    fn step(&mut self, dt: f32, gravity: Vec2, bounds: Option<(f32, f32)>) {
+        for slot in self.slots.iter_mut() {
+            if !slot.alive {
+                continue;
+            }
+            let mut accel = gravity;
+            if slot.force.active() {
+                accel += slot.force.acceleration(slot.particle.mass);
+                slot.force.elapsed += dt;
+            }
+            slot.particle.step(accel, dt);
+            slot.particle.bounce(bounds);
+        }
+    }
+
+    /// Publish the whole world. Handles are (slot position, generation),
+    /// so the renderer can match entities across snapshots by id.
+    fn publish(&self) -> Snapshot {
+        Snapshot {
+            entities: self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.alive)
+                .map(|(index, s)| EntitySnapshot {
+                    id: EntityId { index: index as u32, generation: s.generation },
+                    position: s.particle.position,
+                    velocity: s.particle.velocity,
+                    force_active: s.force.active(),
+                    force_dir: s.force.direction.normalize_or_zero(),
+                    force_mag: s.force.magnitude,
+                })
+                .collect(),
+        }
+    }
 }
 
 // ---------- The physics thread ----------
 
-/// Spawn the simulation thread. It owns `Particle`/`TimedForce` exclusively:
-/// drains `Command`s, steps the simulation at a fixed rate, and publishes a
-/// `Snapshot` every tick ("latest wins" — never blocks on the renderer).
+/// Spawn the simulation thread. It owns the `World` (and everything in it)
+/// exclusively: drains `Command`s, steps the simulation at a fixed rate,
+/// and publishes a `Snapshot` every tick ("latest wins" — never blocks on
+/// the renderer).
 pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -> JoinHandle<()> {
     thread::spawn(move || {
         let dt = TICK.as_secs_f32();
         let gravity = Vec2::new(0.0, 400.0); // screen Y grows downward
 
-        let mut particle = Particle {
-            position: Vec2::new(0.0, 0.0),
-            velocity: Vec2::new(0.0, 0.0),
-            mass: 1.0,
-        };
-        let mut force = TimedForce {
-            direction: DEFAULT_DIRECTION,
-            magnitude: DEFAULT_MAGNITUDE,
-            duration: 0.0,
-            elapsed: 0.0,
-        };
+        let mut world = World::new();
         let mut bounds: Option<(f32, f32)> = None; // until the renderer reports
 
         let mut next = Instant::now();
@@ -112,37 +191,30 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             // 1. Drain commands from the renderer (no blocking — try_recv)
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    Command::ReThrust { direction, magnitude, duration } => {
-                        // Relight along the requested vector
-                        force.direction = direction;
-                        force.magnitude = magnitude;
-                        force.duration = duration;
-                        force.elapsed = 0.0;
+                    Command::Spawn { position, velocity } => {
+                        // The engine mints the handle; it surfaces in the
+                        // next snapshot — there is no reply channel.
+                        world.spawn(Particle { position, velocity, mass: 1.0 });
+                    }
+                    Command::ApplyForce { entity, direction, magnitude, duration } => {
+                        // Relight this entity's force. A stale or unknown
+                        // handle resolves to nothing and is dropped.
+                        if let Some(slot) = world.resolve(entity) {
+                            slot.force = TimedForce { direction, magnitude, duration, elapsed: 0.0 };
+                        }
                     }
                     Command::Viewport { width, height } => bounds = Some((width, height)),
                     Command::Quit => return,
                 }
             }
 
-            // 2. One fixed step
-            let mut accel = gravity;
-            if force.active() {
-                accel += force.acceleration(particle.mass);
-                force.elapsed += dt;
-            }
-            particle.step(accel, dt);
-            particle.bounce(bounds);
+            // 2. One fixed step for every live particle
+            world.step(dt, gravity, bounds);
 
             // 3. Publish snapshot. try_send on a capacity-1 channel is
             //    "latest wins": if the renderer hasn't consumed the last
             //    snapshot, drop this one. Physics NEVER blocks on rendering.
-            let _ = snap_tx.try_send(Snapshot {
-                position: particle.position,
-                velocity: particle.velocity,
-                force_active: force.active(),
-                force_dir: force.direction.normalize_or_zero(),
-                force_mag: force.magnitude,
-            });
+            let _ = snap_tx.try_send(world.publish());
 
             // 4. Pace to 60 Hz
             next += TICK;

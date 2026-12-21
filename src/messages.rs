@@ -1,14 +1,27 @@
 //! The contract between engine and renderer.
 //!
 //! Everything that crosses the thread boundary lives here: both sides only
-//! ever exchange these small `Copy` types — no shared mutable state, no
+//! ever exchange these small value types — no shared mutable state, no
 //! locks. Neither side "owns" this file; that's the point.
 
 use macroquad::math::Vec2;
 
-/// One published physics state, sent engine -> renderer every tick.
+/// A name for one particle in the engine's arena — not a pointer.
+/// `index` picks a slot; `generation` is bumped when a slot is recycled,
+/// so a stale handle fails to resolve instead of silently hitting the
+/// slot's new occupant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EntityId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// One entity's observed state. The `id` is how the renderer addresses
+/// this entity in commands; it is minted by the engine, never chosen by
+/// the renderer.
 #[derive(Clone, Copy)]
-pub struct Snapshot {
+pub struct EntitySnapshot {
+    pub id: EntityId,
     pub position: Vec2,
     pub velocity: Vec2,
     pub force_active: bool,
@@ -16,12 +29,29 @@ pub struct Snapshot {
     pub force_mag: f32,
 }
 
+/// The whole world, published engine -> renderer every tick. Full state,
+/// not deltas: a dropped snapshot loses information but never correctness,
+/// because the next one is complete. (`Clone`, not `Copy` — it owns a Vec.)
+#[derive(Clone)]
+pub struct Snapshot {
+    pub entities: Vec<EntitySnapshot>,
+}
+
 /// Commands sent renderer -> engine.
 pub enum Command {
-    /// Relight the timed force along `direction` (not necessarily
-    /// normalized). SPACE sends the default vector; a mouse click aims
-    /// at the cursor.
-    ReThrust { direction: Vec2, magnitude: f32, duration: f32 },
+    /// Create a particle. The engine mints its `EntityId`; the handle
+    /// arrives in the next snapshot's entity list — there is no reply
+    /// channel, and one tick of latency is expected.
+    Spawn { position: Vec2, velocity: Vec2 },
+    /// Relight the timed force on ONE entity, along `direction` (not
+    /// necessarily normalized). An `entity` handle that is stale, dead,
+    /// or unknown is silently dropped by the engine.
+    ApplyForce {
+        entity: EntityId,
+        direction: Vec2,
+        magnitude: f32,
+        duration: f32,
+    },
     /// Window size, so the simulation knows its world bounds.
     Viewport { width: f32, height: f32 },
     /// Window closing: shut the physics thread down.
