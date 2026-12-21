@@ -24,8 +24,18 @@ use std::sync::mpsc::Sender;
 /// What a click drops into the world: Cmd+click a circle of this
 /// radius, Cmd+Shift+click a box of this half-extent — both 10 px
 /// across, so the world's weight balance doesn't shift with the shape.
+/// This is also the STARTING size of a held spawn: holding Cmd grows
+/// the body from here.
 const SPAWN_RADIUS: f32 = 5.0;
 const SPAWN_HALF: f32 = 5.0;
+
+/// Hold-to-grow bounds. The largest radius a held body may reach (a box's
+/// half-extent scales by the same factor, so a box caps at 8x its start).
+/// Growth is eased — fast at first, slower later — so a short tap still
+/// feels responsive while a long hold stays satisfying without eating the
+/// screen. `GROWTH_RATE` sets how quickly the ease approaches the cap.
+const MAX_RADIUS: f32 = 40.0;
+const GROWTH_RATE: f32 = 3.0;
 
 /// The frame's input state machine.
 ///
@@ -60,6 +70,23 @@ pub struct Input {
     /// The current control anchor, moved by TAB / Shift+TAB. Seeded from
     /// `controlled_token` once that entity is observed.
     controlled: Option<EntityId>,
+    /// A spawn request whose button is still held: the token we sent (to
+    /// find the entity the engine mints for it), the shape kind, and how
+    /// long the button has been down (drives the growth curve). `None`
+    /// when no spawn is being grown.
+    pending: Option<PendingSpawn>,
+}
+
+/// A spawn request that is still being held — the body exists (the engine
+/// minted it from our `Spawn`), and we keep resizing it until release.
+struct PendingSpawn {
+    /// The correlation token we sent with `Spawn`, used to find the
+    /// entity the engine produced (the handle arrives a tick later).
+    token: u32,
+    /// Circle or box; both grow by the same factor.
+    is_box: bool,
+    /// Seconds the button has been held, for the growth curve.
+    held: f32,
 }
 
 impl Input {
@@ -68,6 +95,7 @@ impl Input {
             next_token: 0,
             controlled_token: None,
             controlled: None,
+            pending: None,
         }
     }
 
@@ -76,37 +104,94 @@ impl Input {
     /// controlled entity's handle.
     ///
     /// `latest` is the renderer's most recent observation, BORROWED —
-    /// input never keeps it.
+    /// input never keeps it. `frame_dt` is the wall-clock seconds since
+    /// the previous frame, used to advance the hold-to-grow timer.
     pub fn update(
         &mut self,
         cmd_tx: &Sender<Command>,
         latest: Option<&Snapshot>,
+        frame_dt: f32,
     ) -> Option<EntityId> {
-        // --- Spawn ----------------------------------------------------------
+        // --- Spawn / grow --------------------------------------------------
         // Cmd+click spawns a body (any number): a circle, or a box with
         // Shift also held. The FIRST request earns the correlation token,
         // so we can tell which entity becomes the initial controlled one
         // once the engine publishes it.
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
-            if cmd_held {
-                let (mx, my) = mouse_position();
-                let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-                let shape = if shift_held {
-                    Shape::Box { half_extents: Vec2::new(SPAWN_HALF, SPAWN_HALF) }
-                } else {
-                    Shape::Circle { radius: SPAWN_RADIUS }
-                };
-                let _ = cmd_tx.send(Command::Spawn {
-                    position: Vec2::new(mx, my),
-                    velocity: Vec2::ZERO,
-                    shape,
-                    token: self.next_token,
-                });
-                if self.controlled_token.is_none() {
-                    self.controlled_token = Some(self.next_token);
+        //
+        // Holding Cmd keeps the body alive and GROWS it, pinned in place:
+        // each frame while held we send an Update with a fresh shape AND
+        // immovable=true, so the body holds its spot (and shoves other
+        // bodies aside) instead of falling. Releasing sends one final
+        // Update with immovable=false, dropping it back into the
+        // simulation at whatever size it reached — no minimum hold, the
+        // default size is the floor.
+        let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+        let left_held = is_mouse_button_down(MouseButton::Left);
+
+        if is_mouse_button_pressed(MouseButton::Left) && cmd_held {
+            let (mx, my) = mouse_position();
+            let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+            let shape = if shift_held {
+                Shape::Box { half_extents: Vec2::new(SPAWN_HALF, SPAWN_HALF) }
+            } else {
+                Shape::Circle { radius: SPAWN_RADIUS }
+            };
+            let _ = cmd_tx.send(Command::Spawn {
+                position: Vec2::new(mx, my),
+                velocity: Vec2::ZERO,
+                shape,
+                token: self.next_token,
+            });
+            if self.controlled_token.is_none() {
+                self.controlled_token = Some(self.next_token);
+            }
+            // Track this request so we can grow it once the engine mints
+            // the entity (the handle arrives a tick later, keyed by token).
+            self.pending = Some(PendingSpawn {
+                token: self.next_token,
+                is_box: shift_held,
+                held: 0.0,
+            });
+            self.next_token += 1;
+        }
+
+        // Grow while held: advance the hold timer, find the entity our
+        // token produced, and send an Update at the eased growth size,
+        // pinned in place. The body may not have appeared yet (one tick of
+        // latency) — skip until it does; the Spawn already happened, so
+        // nothing is lost.
+        if let Some(p) = self.pending.as_mut() {
+            // Locate the entity our token produced, if the engine has
+            // published it yet.
+            let target = latest.and_then(|s| s.entities.iter().find(|e| e.token == p.token));
+            if left_held && cmd_held {
+                p.held += frame_dt;
+                if let Some(e) = target {
+                    let growth = 1.0 - (-GROWTH_RATE * p.held).exp(); // eased 0..1
+                    let scale = 1.0 + (MAX_RADIUS / SPAWN_RADIUS - 1.0) * growth;
+                    let shape = if p.is_box {
+                        let he = Vec2::new(SPAWN_HALF, SPAWN_HALF) * scale;
+                        Shape::Box { half_extents: he }
+                    } else {
+                        Shape::Circle { radius: SPAWN_RADIUS * scale }
+                    };
+                    let _ = cmd_tx.send(Command::Update {
+                        entity: e.id,
+                        shape: Some(shape),
+                        immovable: Some(true),
+                    });
                 }
-                self.next_token += 1;
+            } else {
+                // Released (or Cmd let go): settle at the last size and
+                // hand the body back to the simulation so it falls.
+                if let Some(e) = target {
+                    let _ = cmd_tx.send(Command::Update {
+                        entity: e.id,
+                        shape: None,
+                        immovable: Some(false),
+                    });
+                }
+                self.pending = None;
             }
         }
 
@@ -168,8 +253,7 @@ impl Input {
         // --- Thrust ---------------------------------------------------------
         // Hold left click with no spawn modifier, toward the cursor.
         // Fire-and-forget: if the handle went stale, the engine drops it.
-        let super_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
-        if is_mouse_button_down(MouseButton::Left) && !super_held {
+        if left_held && !cmd_held {
             if let Some(id) = self.controlled {
                 if let Some(e) = ordered.iter().find(|e| e.id == id) {
                     let (mx, my) = mouse_position();

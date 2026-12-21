@@ -66,6 +66,8 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
     // Input sampling owns the command-time state (token counter,
     // once-per-session flag, modifier routing) — see `crate::input`.
     let mut input = Input::new();
+    // Wall-clock time of the previous frame, for the hold-to-grow timer.
+    let mut prev_frame = Instant::now();
 
     loop {
         // Keep the physics world in sync with the window size.
@@ -88,10 +90,15 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         }
 
         // Sample input for this frame: it BORROWS the latest observation,
-        // sends whatever Spawn/ApplyForce commands the clicks produced,
-        // cycles the control anchor on TAB, and hands back the controlled
-        // handle — the same handle the draw loop colors by below.
-        let controlled = input.update(cmd_tx, latest.as_ref().map(|s| &s.snap));
+        // sends whatever Spawn/Update/ApplyForce commands the clicks and
+        // holds produced, cycles the control anchor on TAB, and hands back
+        // the controlled handle — the same handle the draw loop colors by
+        // below. `frame_dt` advances the hold-to-grow timer.
+        let now = Instant::now();
+        let frame_dt = (now - prev_frame).as_secs_f32();
+        prev_frame = now;
+        let controlled =
+            input.update(cmd_tx, latest.as_ref().map(|s| &s.snap), frame_dt);
 
         clear_background(Color::new(0.1, 0.1, 0.15, 1.0));
 
@@ -158,7 +165,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         }
 
         draw_text(
-            "CMD+CLICK: circle   CMD+SHIFT+CLICK: box   TAB / SHIFT+TAB: cycle   HOLD: thrust",
+            "CMD+CLICK: circle   CMD+SHIFT+CLICK: box   HOLD CMD+CLICK: grow   TAB / SHIFT+TAB: cycle   HOLD: thrust",
             10.0, 45.0, 20.0, GRAY,
         );
 
