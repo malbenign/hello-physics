@@ -129,10 +129,6 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                     e.position
                 };
 
-                // Velocity vector (scaled for visibility)
-                let v_tip = pos + e.velocity * 0.3;
-                draw_line(pos.x, pos.y, v_tip.x, v_tip.y, 2.0, GREEN);
-
                 // Force band while it's active — drawn from the body to the
                 // cursor so the line reads as the band being stretched.
                 if e.force_active {
