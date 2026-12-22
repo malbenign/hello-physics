@@ -27,6 +27,12 @@ const DENSITY: f32 = 0.01;
 /// alike.
 const RESTITUTION: f32 = 0.3;
 
+/// Velocity damping per second (exponential decay). Without it the
+/// simulation is lossless: a body oscillating on a rubber band would
+/// swing forever. This bleeds off energy so oscillations decay and the
+/// body settles at its equilibrium point.
+const DAMPING: f32 = 0.3;
+
 /// Overlaps are corrected by `CORRECTION_PERCENT` of the depth beyond
 /// `PENETRATION_SLOP` per tick. The slop keeps resting contacts from
 /// jittering; the percentage keeps multi-body chains from overshooting.
@@ -71,6 +77,9 @@ impl Body {
     fn step(&mut self, accel: Vec2, dt: f32) {
         // Semi-implicit Euler: velocity first, then position.
         self.velocity += accel * dt;
+        // Exponential velocity damping — bleeds off energy so a body
+        // on a rubber band settles instead of oscillating forever.
+        self.velocity *= (-DAMPING * dt).exp();
         self.position += self.velocity * dt;
     }
 
