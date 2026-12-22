@@ -47,6 +47,12 @@ const SPAWN_HALF: f32 = 5.0;
 const MAX_RADIUS: f32 = 56.57;
 const GROWTH_RATE: f32 = 2.1;
 
+/// Natural length of the rubber band in pixels. Below this distance
+/// the band is slack and produces no pull; above it, tension grows
+/// linearly (plus a cubic stiffening term) with the stretch past the
+/// rest length.
+const REST_LENGTH: f32 = 20.0;
+
 /// How close a click may be to a body and still count as hitting it, in
 /// pixels. Bodies are only ~10 px across, so exact containment makes them
 /// fiddly to click; a small halo means a near-miss still selects (or
@@ -448,10 +454,11 @@ impl Input {
                 let (mx, my) = mouse_position();
                 let dir = Vec2::new(mx, my) - e.position;
                 let distance = dir.length();
-                if distance > 1e-6 {
-                    // Rubber band: a Hooke's-law term plus a cubic term that
-                    // stiffens as the band stretches far, so it pulls harder
-                    // the further the cursor gets.
+                if distance > REST_LENGTH {
+                    // Rubber band: tension is zero until the band is
+                    // stretched past its rest length, then grows with
+                    // the stretch — a Hooke's-law linear term plus a
+                    // cubic term that stiffens as the band stretches far.
                     //
                     // Tuned so the band can lift the heaviest body
                     // (a ~57px box, mass ~128) from closer range: that
@@ -460,8 +467,9 @@ impl Input {
                     // that force at ~430px, so very heavy bodies need a
                     // tighter pull — a deliberate trade for letting light
                     // bodies respond snappily.
-                    let linear_component = distance * 5.0;
-                    let cubic_component = distance.powi(3) * 0.0009;
+                    let stretch = distance - REST_LENGTH;
+                    let linear_component = stretch * 5.0;
+                    let cubic_component = stretch.powi(3) * 0.0009;
                     let magnitude = linear_component + cubic_component;
 
                     let _ = cmd_tx.send(Command::ApplyForce {
