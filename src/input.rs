@@ -37,13 +37,15 @@ use std::sync::mpsc::Sender;
 const SPAWN_RADIUS: f32 = 5.0;
 const SPAWN_HALF: f32 = 5.0;
 
-/// Hold-to-grow bounds. The largest radius a held body may reach (a box's
-/// half-extent scales by the same factor, so a box caps at 8x its start).
-/// Growth is eased — fast at first, slower later — so a short tap still
-/// feels responsive while a long hold stays satisfying without eating the
-/// screen. `GROWTH_RATE` sets how quickly the ease approaches the cap.
-const MAX_RADIUS: f32 = 40.0;
-const GROWTH_RATE: f32 = 3.0;
+/// Hold-to-grow bounds. The largest radius a held body may reach —
+/// about twice its current cap's area (√2 × 40 ≈ 56.6), so a held body
+/// grows to roughly 4× the linear cap it used to have. Growth is eased —
+/// fast at first, slower later — so a short tap still feels responsive
+/// while a long hold stays satisfying without eating the screen.
+/// `GROWTH_RATE` sets how quickly the ease approaches the cap; lower is
+/// slower.
+const MAX_RADIUS: f32 = 56.57;
+const GROWTH_RATE: f32 = 2.1;
 
 /// How close a click may be to a body and still count as hitting it, in
 /// pixels. Bodies are only ~10 px across, so exact containment makes them
@@ -451,11 +453,13 @@ impl Input {
                     // stiffens as the band stretches far, so it pulls harder
                     // the further the cursor gets.
                     //
-                    // Tuned so the band can (slowly) lift the heaviest body
-                    // (a 40px box, mass 64) from ~300px out: that needs a
-                    // force of mass x gravity = 25,600, and these constants
-                    // give ~25,800 at 300px. The margin is deliberately thin
-                    // — a heavier pull just makes light bodies rocket.
+                    // Tuned so the band can lift the heaviest body
+                    // (a ~57px box, mass ~128) from closer range: that
+                    // needs a force of mass x gravity = ~51,200, and these
+                    // constants give ~25,800 at 300px. The band reaches
+                    // that force at ~430px, so very heavy bodies need a
+                    // tighter pull — a deliberate trade for letting light
+                    // bodies respond snappily.
                     let linear_component = distance * 5.0;
                     let cubic_component = distance.powi(3) * 0.0009;
                     let magnitude = linear_component + cubic_component;
