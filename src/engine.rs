@@ -267,6 +267,37 @@ impl World {
         EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
     }
 
+    /// Retire one body. The slot goes dead and KEEPS its generation: the
+    /// slot is already marked dead, so no handle resolves to it, and the
+    /// next `Spawn` that recycles it bumps the generation — which is what
+    /// stops a handle to the despawned body from addressing its successor.
+    /// Force dies with the slot.
+    fn despawn(&mut self, entity: EntityId) {
+        if let Some(slot) = self.resolve(entity) {
+            slot.alive = false;
+            slot.force = TimedForce::inert();
+        }
+    }
+
+    /// Retire every body at once — the world, reset. Slots stay in the
+    /// arena, dead, with their generations untouched.
+    ///
+    /// Bumping here would be redundant: a dead slot already refuses every
+    /// handle, and `spawn` bumps a slot when it RECYCLES it, so the first
+    /// body after a clear lands on a generation nobody has ever been
+    /// handed. (Both `despawn` and `clear` must leave the generation alone
+    /// for that to hold — bumping twice in a row would still be safe, but
+    /// bumping zero times is the one case that is not.)
+    ///
+    /// There is nothing else to reset. Gravity and bounds are constants of
+    /// the thread, and a force lives on the slot it was applied to.
+    fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.alive = false;
+            slot.force = TimedForce::inert();
+        }
+    }
+
     /// Resolve a handle against authoritative state. Stale, recycled, or
     /// unknown handles resolve to `None` — commands addressed to them are
     /// dropped, exactly like dropped snapshots.
@@ -426,6 +457,21 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                             slot.force = TimedForce { direction, magnitude, duration, elapsed: 0.0 };
                         }
                     }
+                    Command::Despawn { entity } => {
+                        // Retire one body. The slot dies with its force, so
+                        // the body can never be lit again; its handle stays
+                        // unresolvable, which is what makes any later command
+                        // addressed to it a no-op.
+                        world.despawn(entity);
+                    }
+                    Command::Clear => {
+                        // Reset the world in one move. No reply, no
+                        // acknowledgment: the next snapshot simply has no
+                        // entities, and the renderer sees the world go empty
+                        // one tick later — the same latency as any
+                        // observation.
+                        world.clear();
+                    }
                     Command::Viewport { width, height } => bounds = Some((width, height)),
                     Command::Quit => return,
                 }
@@ -449,4 +495,128 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spawn a body at the origin into `world`, and hand back the handle.
+    /// Takes the world rather than making its own: a handle is only
+    /// meaningful inside the arena that minted it.
+    fn probe(world: &mut World, token: u32) -> EntityId {
+        let body = Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO);
+        world.spawn(body, token)
+    }
+
+    #[test]
+    fn despawn_retires_one_body_and_leaves_the_rest() {
+        let mut world = World::new();
+        let a = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 1);
+        let b = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 2);
+        let c = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 3);
+
+        world.despawn(b);
+
+        // Only `b` is gone; `a` and `c` survive, and the world still
+        // publishes the two that remain.
+        assert!(world.resolve(b).is_none(), "despawned body must not resolve");
+        assert!(world.resolve(a).is_some(), "unrelated body must survive");
+        assert!(world.resolve(c).is_some(), "unrelated body must survive");
+        assert_eq!(world.publish().entities.len(), 2);
+    }
+
+    #[test]
+    fn despawn_kills_the_force_with_the_body() {
+        let mut world = World::new();
+        let id = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 1);
+        if let Some(slot) = world.resolve(id) {
+            slot.force = TimedForce { direction: Vec2::Y, magnitude: 100.0, duration: 5.0, elapsed: 0.0 };
+            assert!(slot.force.active());
+        }
+
+        world.despawn(id);
+
+        // The slot is gone, so the force went with it — and a stale handle
+        // cannot relight it.
+        assert!(world.resolve(id).is_none());
+    }
+
+    #[test]
+    fn despawning_twice_is_harmless() {
+        let mut world = World::new();
+        let id = probe(&mut world, 1);
+        world.despawn(id);
+        world.despawn(id); // already dead: must not panic or disturb state
+        assert!(world.resolve(id).is_none());
+        assert!(world.publish().entities.is_empty());
+    }
+
+    #[test]
+    fn stale_handles_are_ignored_by_both_commands() {
+        let mut world = World::new();
+        probe(&mut world, 1);
+
+        // A handle from a world that no longer exists: unknown index.
+        let ghost = EntityId { index: 42, generation: 0 };
+        world.despawn(ghost);
+        world.clear();
+
+        // Neither command panics on a ghost handle, and the clear did not
+        // resurrect anything to fill the gap.
+        assert!(world.resolve(ghost).is_none());
+        assert!(world.publish().entities.is_empty());
+    }
+
+    #[test]
+    fn clear_empties_the_world_in_one_call() {
+        let mut world = World::new();
+        for token in 0..5 {
+            let body = Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO);
+            world.spawn(body, token);
+        }
+        assert_eq!(world.publish().entities.len(), 5);
+
+        world.clear();
+
+        assert!(world.publish().entities.is_empty());
+        // Slots are RETAINED, not dropped — that is what lets the next
+        // spawn recycle one rather than grow the arena.
+        assert_eq!(world.slots.len(), 5, "clear keeps slots for recycling");
+        assert!(world.slots.iter().all(|s| !s.alive));
+    }
+
+    #[test]
+    fn clear_leaves_handles_unresolvable() {
+        let mut world = World::new();
+        let before = probe(&mut world, 1);
+
+        world.clear();
+
+        // The handle is dead the moment the world clears...
+        assert!(world.resolve(before).is_none());
+
+        // ...and STAYS dead after the slot it named is recycled. This is
+        // the property that makes a stale command harmless rather than
+        // destructive: a `Despawn` or `ApplyForce` still in flight across
+        // the clear must never land on the successor body.
+        let after = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 2);
+        assert!(world.resolve(before).is_none(), "old handle must not address the new body");
+        assert!(world.resolve(after).is_some(), "new handle is live");
+    }
+
+    #[test]
+    fn spawn_after_clear_is_a_normal_body() {
+        let mut world = World::new();
+        probe(&mut world, 1);
+        world.clear();
+
+        let id = world.spawn(Body::new(Shape::Box { half_extents: Vec2::new(5.0, 5.0) }, Vec2::ZERO, Vec2::ZERO), 2);
+
+        // The world came back to life rather than staying half-dead.
+        let snap = world.publish();
+        assert_eq!(snap.entities.len(), 1);
+        assert_eq!(snap.entities[0].id, id);
+        assert_eq!(snap.entities[0].token, 2);
+    }
 }

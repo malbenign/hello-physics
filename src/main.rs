@@ -9,9 +9,10 @@
 // This file only wires everything together: create the channels, start the
 // physics thread, run the renderer, then shut down cleanly.
 //
-// Cmd+click spawns a circle, Cmd+Shift+click a box (the first becomes the
-// one you control); TAB / Shift+TAB cycle control, and holding the mouse
-// thrusts toward the cursor.
+// Cmd+click spawns a circle, Cmd+Shift+click a box; a plain click picks the
+// body under the cursor as the one you control, Shift+click retires it, and
+// holding the mouse thrusts toward the cursor. Cmd+R asks (Y/N) before
+// clearing the world, and 'h' opens the list of controls.
 
 mod engine;
 mod input;

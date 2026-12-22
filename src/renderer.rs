@@ -44,6 +44,145 @@ fn activate_app() {
 #[cfg(not(target_os = "macos"))]
 fn activate_app() {}
 
+/// The controls list the `h` overlay shows. One entry per gesture, key on
+/// the left and what it does on the right, so the two columns line up.
+const HELP_LINES: [(&str, &str); 8] = [
+    ("CLICK", "control the body under the cursor"),
+    ("HOLD", "thrust toward the cursor"),
+    ("CMD + CLICK", "spawn a circle (hold to grow it)"),
+    ("CMD + SHIFT + CLICK", "spawn a box"),
+    ("SHIFT + CLICK", "despawn the body under the cursor"),
+    ("CMD + R", "clear the world (asks first)"),
+    ("H", "show or hide this help"),
+    ("CMD + W", "quit"),
+];
+
+/// Draw the help overlay: a dimmed veil, a title, the controls list, and
+/// the key that dismisses it.
+///
+/// Sized from what the font actually reserves — `measure_text` first, then
+/// lay out from the measured heights — so the panel fits at any window size
+/// and no line is clipped. The veil is drawn over the world so the overlay
+/// reads as a panel rather than as text spilled on top of the simulation.
+fn draw_help() {
+    draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.72));
+
+    let title = "Controls";
+    let dismiss = "press H or ESC to close";
+    let title_size = 28.0;
+    let size = 20.0;
+
+    let title_dims = measure_text(title, None, title_size as u16, 1.0);
+    let dismiss_dims = measure_text(dismiss, None, size as u16, 1.0);
+
+    // Measure the widest key and the widest description, so the two columns
+    // can be centred as a block without measuring every line twice.
+    let mut key_w: f32 = 0.0;
+    let mut desc_w: f32 = 0.0;
+    let mut line_step: f32 = 0.0;
+    for (key, desc) in HELP_LINES {
+        let kd = measure_text(key, None, size as u16, 1.0);
+        let dd = measure_text(desc, None, size as u16, 1.0);
+        key_w = key_w.max(kd.width);
+        desc_w = desc_w.max(dd.width);
+        line_step = line_step.max(kd.height.max(dd.height));
+    }
+
+    let pad_x = 28.0;
+    let pad_y = 24.0;
+    let key_gap = 20.0;
+    let title_gap = 18.0;
+    let dismiss_gap = 22.0;
+
+    // The table is key column + gutter + description column.
+    let table_w = key_w + key_gap + desc_w;
+    let text_w = table_w.max(title_dims.width).max(dismiss_dims.width);
+    let box_w = text_w + 2.0 * pad_x;
+    // Baselines stack: title, then one line per gesture, then the dismiss
+    // hint. Each line occupies its own measured height.
+    let box_h = title_dims.height
+        + title_gap
+        + line_step * HELP_LINES.len() as f32
+        + dismiss_gap
+        + dismiss_dims.height
+        + 2.0 * pad_y;
+
+    // Clamp the box into the window: on a short window the panel would
+    // otherwise run off both edges.
+    let bx = ((screen_width() - box_w) / 2.0).max(0.0);
+    let by = ((screen_height() - box_h) / 2.0).max(0.0);
+
+    draw_rectangle(bx, by, box_w, box_h, Color::new(0.13, 0.13, 0.18, 1.0));
+    draw_rectangle_lines(bx, by, box_w, box_h, 2.0, SKYBLUE);
+
+    // Centre the table inside the panel, so the key column sits where the
+    // widest line's key column would.
+    let table_x = bx + (box_w - table_w) / 2.0;
+    let title_x = bx + (box_w - title_dims.width) / 2.0;
+    let dismiss_x = bx + (box_w - dismiss_dims.width) / 2.0;
+
+    // `draw_text` takes a BASELINE, and `offset_y` is the ascent above it,
+    // so the first baseline is pad_y below the top plus its own ascent.
+    let mut baseline = by + pad_y + title_dims.offset_y;
+    draw_text(title, title_x, baseline, title_size, WHITE);
+
+    baseline += title_gap + line_step;
+    for (i, (key, desc)) in HELP_LINES.iter().enumerate() {
+        let y = baseline + i as f32 * line_step;
+        draw_text(key, table_x, y, size, SKYBLUE);
+        draw_text(desc, table_x + key_w + key_gap, y, size, LIGHTGRAY);
+    }
+
+    draw_text(dismiss, dismiss_x, baseline + (HELP_LINES.len() as f32 - 1.0) * line_step + dismiss_gap, size, GRAY);
+}
+
+/// Draw the Cmd+R confirmation: a dimmed veil over the world, a panel with
+/// the question, and the two answers.
+///
+/// The veil is drawn OVER everything (this is the last thing the frame
+/// does) so the prompt reads as modal — the world behind it is still
+/// visible, because "what am I about to lose?" is the question being
+/// asked, but nothing behind it can be clicked.
+fn draw_clear_prompt(count: u32) {
+    // Dim the world without hiding it.
+    draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.55));
+
+    let question = format!("Clear the world? This destroys {} {}.", count, if count == 1 { "body" } else { "bodies" });
+    let answers = "Y: clear   N / ESC: keep";
+
+    let size = 24.0;
+    // `draw_text` takes a BASELINE, and `offset_y` is the ascent above it,
+    // so a line occupies `offset_y` above its y and `height - offset_y`
+    // below. Measuring first means the panel is sized from what the font
+    // actually reserves rather than from the nominal font size, and the
+    // text lands inside the box at any window size.
+    let question_dims = measure_text(&question, None, size as u16, 1.0);
+    let answers_dims = measure_text(answers, None, size as u16, 1.0);
+
+    let pad_x = 24.0;
+    let pad_y = 20.0;
+    let gap = 14.0;
+    let text_w = question_dims.width.max(answers_dims.width);
+    // Baseline-to-baseline is the tallest line's height, plus the gap.
+    let line_step = question_dims.height.max(answers_dims.height);
+    let box_w = text_w + 2.0 * pad_x;
+    let box_h = line_step + gap + 2.0 * pad_y;
+
+    let cx = screen_width() / 2.0;
+    let cy = screen_height() / 2.0;
+    let bx = cx - box_w / 2.0;
+    let by = cy - box_h / 2.0;
+
+    draw_rectangle(bx, by, box_w, box_h, Color::new(0.13, 0.13, 0.18, 1.0));
+    draw_rectangle_lines(bx, by, box_w, box_h, 2.0, SKYBLUE);
+
+    // First line's baseline sits pad_y below the top, plus its own ascent.
+    let first_baseline = by + pad_y + question_dims.offset_y;
+    draw_text(&question, cx - question_dims.width / 2.0, first_baseline, size, WHITE);
+    let second_baseline = first_baseline + line_step + gap;
+    draw_text(answers, cx - answers_dims.width / 2.0, second_baseline, size, GRAY);
+}
+
 /// Run the render loop until the window close is requested.
 ///
 /// The command channel is borrowed, not moved, so the caller keeps the
@@ -70,9 +209,11 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
     let mut prev_frame = Instant::now();
 
     loop {
-        // Keep the physics world in sync with the window size.
+        // Keep the physics world in sync with the window size — but NOT
+        // while the clear prompt is up: the world is frozen mid-question,
+        // and a resize is not a consent to change it.
         let (w, h) = (screen_width(), screen_height());
-        if w != last_w || h != last_h {
+        if !input.confirming() && (w != last_w || h != last_h) {
             last_w = w;
             last_h = h;
             let _ = cmd_tx.send(Command::Viewport { width: w, height: h });
@@ -91,9 +232,9 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
         // Sample input for this frame: it BORROWS the latest observation,
         // sends whatever Spawn/Update/ApplyForce commands the clicks and
-        // holds produced, cycles the control anchor on TAB, and hands back
-        // the controlled handle — the same handle the draw loop colors by
-        // below. `frame_dt` advances the hold-to-grow timer.
+        // holds produced, and hands back the controlled handle — the same
+        // handle the draw loop colors by below. `frame_dt` advances the
+        // hold-to-grow timer.
         let now = Instant::now();
         let frame_dt = (now - prev_frame).as_secs_f32();
         prev_frame = now;
@@ -162,26 +303,48 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 }
             }
 
-            // The world starts empty (no founding body): say so.
+            // The world starts empty (no founding body): say so, and point
+            // at the help rather than spelling out every gesture here.
             if b.snap.entities.is_empty() {
-                draw_text("the world is empty: Cmd+click for a circle, Cmd+Shift+click for a box", 10.0, 20.0, 20.0, WHITE);
+                draw_text("the world is empty — press 'h' for help", 10.0, 20.0, 20.0, WHITE);
             }
         } else {
             draw_text("waiting for first snapshot...", 10.0, 20.0, 20.0, WHITE);
         }
 
-        draw_text(
-            "CMD+CLICK: circle   CMD+SHIFT+CLICK: box   HOLD CMD+CLICK: grow   TAB / SHIFT+TAB: cycle   HOLD: thrust",
-            10.0, 45.0, 20.0, GRAY,
-        );
+        // One short line, always: the full list lives behind 'h'. A hint bar
+        // long enough to be complete ran off the edge of the default window,
+        // and a controls list nobody can read is worse than none.
+        draw_text("press 'h' for help", 10.0, 45.0, 20.0, GRAY);
 
         // Quit: the window-close button / Cmd+Q (macroquad's own
         // detection), plus Cmd+W — the macOS "close window" convention,
         // which macroquad does not catch on its own.
+        //
+        // Suppressed while the clear prompt is up: Cmd+R is a question
+        // now, and the window must not close in the middle of answering
+        // it. Cmd+W stays live — closing the window is a decision the
+        // user can always make.
         let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
-        if is_quit_requested() || (cmd_held && is_key_pressed(KeyCode::W)) {
+        if !input.confirming() && (is_quit_requested() || (cmd_held && is_key_pressed(KeyCode::W))) {
             break;
         }
+
+        // The help overlay. Drawn over the world like the clear prompt, but
+        // it does NOT suspend input — help is meant to be readable mid-play,
+        // and the world keeps simulating behind it.
+        if input.help_open() {
+            draw_help();
+        }
+
+        // The clear confirmation. Drawn LAST so it sits over the world it
+        // is about to destroy, and while it is up the rest of input is
+        // suspended (see `crate::input`) — the prompt is the only thing
+        // the frame can do.
+        if let Some(count) = input.pending_clear_count() {
+            draw_clear_prompt(count);
+        }
+
         next_frame().await;
     }
 }

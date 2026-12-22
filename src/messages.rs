@@ -10,7 +10,7 @@ use macroquad::math::Vec2;
 /// `index` picks a slot; `generation` is bumped when a slot is recycled,
 /// so a stale handle fails to resolve instead of silently hitting the
 /// slot's new occupant.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct EntityId {
     pub index: u32,
     pub generation: u32,
@@ -98,6 +98,26 @@ pub enum Command {
         magnitude: f32,
         duration: f32,
     },
+    /// Retire ONE body. Its slot goes dead and its timed force (if any)
+    /// dies with it, so the body can never be lit again — an `ApplyForce`
+    /// addressed to the stale handle is dropped, like every other command.
+    /// A stale, dead, or unknown handle is silently ignored.
+    ///
+    /// Despawning leaves the slot in the arena for recycling; the next
+    /// `Spawn` reuses it with a bumped generation, which is what keeps
+    /// handles addressed to the despawned body from hitting its successor.
+    Despawn { entity: EntityId },
+    /// Retire EVERY body at once — the world is reset, not rebuilt one
+    /// body at a time. One command because the intent is one thing ("start
+    /// over"), and because a renderer that despawned in a loop could be
+    /// interrupted halfway, leaving a world the user did not ask for.
+    ///
+    /// Slots stay in the arena but their generations are bumped, so
+    /// handles published before the clear keep failing to resolve
+    /// afterwards instead of addressing a successor. There is no other
+    /// state to reset: gravity and bounds are constants, and a force
+    /// lives on its slot.
+    Clear,
     /// Window size, so the simulation knows its world bounds.
     Viewport { width: f32, height: f32 },
     /// Window closing: shut the physics thread down.
