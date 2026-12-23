@@ -17,7 +17,7 @@
 // and 'h' opens the list of controls.
 
 mod engine;
-mod input;
+mod controller;
 mod messages;
 mod renderer;
 

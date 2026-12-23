@@ -6,13 +6,13 @@
 //! detection, keeping the engine's world bounds in sync with the window
 //! size, and the snapshot history.
 //!
-//! Input sampling lives in [`crate::input`] — same thread (the window
+//! Input sampling lives in [`crate::controller`] — same thread (the window
 //! pumps input events here), own state machine, no copy of the world: it
 //! borrows the latest snapshot each frame and returns the controlled
 //! handle, which this module colors by.
 
 use crate::engine::TICK;
-use crate::input::{FUSE_DARK, FUSE_FLASHES, FUSE_LIT, FUSE_TOTAL, Input};
+use crate::controller::{FUSE_DARK, FUSE_FLASHES, FUSE_LIT, FUSE_TOTAL, Input};
 use crate::messages::{Command, EntityId, Shape, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
@@ -61,9 +61,9 @@ const HELP_LINES: [(&str, &str); 10] = [
 
 /// The flash the renderer draws on a body whose fuse is burning.
 ///
-/// Takes the fuse's progress (`0.0..=1.0`, handed over by `crate::input`)
+/// Takes the fuse's progress (`0.0..=1.0`, handed over by `crate::controller`)
 /// and returns whether the body is LIT. The rhythm lives in
-/// [`crate::input::FUSE_FLASHES`]; this only walks it, so the timing table
+/// [`crate::controller::FUSE_FLASHES`]; this only walks it, so the timing table
 /// exists in exactly one place.
 ///
 /// Each flash is a lit half followed by a dark half, and the split is fixed
@@ -114,7 +114,7 @@ const SHADE_DARK: f32 = 0.34;
 ///
 /// The mixing is its own rather than `RandomState`, and that is a correction
 /// worth recording. The obvious implementation reached for
-/// `RandomState::new().build_hasher()` — the same source `crate::input::Random`
+/// `RandomState::new().build_hasher()` — the same source `crate::controller::Random`
 /// uses for the fill's positions — and that is WRONG here. `RandomState` keys
 /// are random PER INSTANCE, so every call got a different key and the same
 /// body came back a different shade each time it was drawn. That is fine for
@@ -290,7 +290,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
     let mut last_h = 0.0;
 
     // Input sampling owns the command-time state (token counter,
-    // once-per-session flag, modifier routing) — see `crate::input`.
+    // once-per-session flag, modifier routing) — see `crate::controller`.
     let mut input = Input::new();
     // Wall-clock time of the previous frame, for the hold-to-grow timer.
     let mut prev_frame = Instant::now();
@@ -381,7 +381,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 // The controlled body stands out; the rest recede into a spread
                 // of greys, each body keeping its own shade for as long as it
                 // lives. Control is renderer-side knowledge derived in
-                // `crate::input` — the engine snapshot stays policy-free.
+                // `crate::controller` — the engine snapshot stays policy-free.
                 let mut color = if Some(e.id) == controlled {
                     SKYBLUE
                 } else {
@@ -443,7 +443,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         }
 
         // The help overlay. Drawn over the world like the clear prompt, and
-        // it now suspends the world too — see `crate::input::wants_pause`.
+        // it now suspends the world too — see `crate::controller::wants_pause`.
         // Opening it mid-play used to let the world run on behind the panel,
         // so the bodies you were reading about had moved by the time you
         // closed it.
@@ -453,7 +453,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
         // The clear confirmation. Drawn LAST so it sits over the world it
         // is about to destroy, and while it is up the rest of input is
-        // suspended (see `crate::input`) — the prompt is the only thing
+        // suspended (see `crate::controller`) — the prompt is the only thing
         // the frame can do.
         if let Some(count) = input.pending_clear_count() {
             draw_clear_prompt(count);
