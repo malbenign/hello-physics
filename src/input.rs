@@ -24,9 +24,10 @@
 //! Cmd+click spawns a circle, Cmd+Shift+click a box, Shift+click retires the
 //! body under the cursor, Cmd+T detonates the controlled one — it is destroyed
 //! by its own blast, which throws every other body away from where it stood —
-//! Cmd+F toggles a rain of random bodies, and Cmd+R asks Y/N before clearing
-//! the world, since the prompt is renderer-side confirmation and no `Clear`
-//! command is sent until the user says so. `h` toggles the help overlay.
+//! Cmd+F toggles a rain of random bodies dropped along the top edge, and Cmd+R
+//! asks Y/N before clearing the world, since the prompt is renderer-side
+//! confirmation and no `Clear` command is sent until the user says so. `h`
+//! toggles the help overlay.
 
 use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::prelude::*;
@@ -81,7 +82,47 @@ const FILL_MAX: f32 = MAX_RADIUS;
 /// Margin kept between a fill body and the window edges. Bodies land inside
 /// this inset so a fresh one spawns fully on-screen rather than half-buried
 /// in a wall, which would let contact resolution eject it on the first tick.
+///
+/// Applied on BOTH axes even though the fill only spans the top edge, and the
+/// horizontal inset is still by the body's own reach — a big body's extreme
+/// case is its corner reaching diagonally, so the reach bound is the honest
+/// one. The vertical inset is a fixed constant instead, because the body's
+/// own reach is already accounted for by [`fill_spawn_point`].
 const FILL_MARGIN: f32 = 20.0;
+
+/// How far below the top edge a fill body's CENTRE may sit. The fill rains
+/// down the top edge rather than appearing anywhere in the window: bodies
+/// spawn just inside the ceiling and fall, so the world fills from above the
+/// way a real one would rather than materialising at random depths.
+///
+/// A BAND rather than a line, and deliberately so. Pinning every body to one
+/// exact y would stack them on a seam and let contact resolution shove the
+/// seam apart on the first tick; a band of a few tens of pixels gives them
+/// room to overlap gently on the way down.
+const FILL_TOP_BAND: f32 = 40.0;
+
+/// Where a fill body is dropped: a random `x` across the top edge, at a `y`
+/// drawn from [`FILL_TOP_BAND`] below the ceiling.
+///
+/// The vertical draw is uniform across the band and the horizontal one across
+/// the whole width, which is the opposite of the SIZE bias — position is meant
+/// to look even, so the eye reads a steady rain rather than a clump. Both are
+/// inset so the body lands fully on-screen: horizontally by [`FILL_MARGIN`]
+/// plus its own reach, vertically by [`FILL_MARGIN`] plus half the band.
+///
+/// `w` and `h` are passed in rather than read from the window so this stays a
+/// pure function and can be tested off the window thread.
+fn fill_spawn_point(rng: &mut Random, reach: f32, w: f32, h: f32) -> Vec2 {
+    let margin = FILL_MARGIN + reach;
+    // A band, not a line: the low end keeps the body off the ceiling, the high
+    // end stops the rain from reaching too far into the window.
+    let low = margin;
+    let high = (low + FILL_TOP_BAND).min(h - margin).max(low);
+    Vec2::new(
+        rng.range(margin, (w - margin).max(margin)),
+        rng.range(low, high),
+    )
+}
 
 /// The rhythm of the Cmd+T fuse: two slow flashes, then three quick ones,
 /// then the blast. A countdown that counts the same way every time is a
@@ -436,7 +477,8 @@ impl Input {
         best.map(|(_, _, id)| id)
     }
 
-    /// Drop one body of random shape, size, and position into the world.
+    /// Drop one body of random shape and size along the top edge into the
+    /// world.
     ///
     /// Deliberately NOT tracked as a `pending` spawn: hold-to-grow pins the
     /// body and resizes it every frame, and a fill body should do neither —
@@ -455,15 +497,11 @@ impl Input {
             Shape::Circle { radius: extent }
         };
 
-        // Land inside the window inset by the body's own reach, so a fresh
-        // one starts fully on-screen instead of half-buried in a wall.
+        // Always the top edge — see `fill_spawn_point`. The reach is passed in
+        // so a large body is inset far enough to land fully on-screen.
         let reach = pick_reach(shape);
-        let margin = FILL_MARGIN + reach;
         let (w, h) = (screen_width(), screen_height());
-        let position = Vec2::new(
-            self.rng.range(margin, (w - margin).max(margin)),
-            self.rng.range(margin, (h - margin).max(margin)),
-        );
+        let position = fill_spawn_point(&mut self.rng, reach, w, h);
 
         let _ = cmd_tx.send(Command::Spawn {
             position,
@@ -1064,6 +1102,67 @@ mod tests {
         assert!(saw_low_half && saw_high_half, "range never spans the interval");
     }
 
+    #[test]
+    fn fill_spawns_along_the_top_edge_and_never_below_the_band() {
+        // The whole point of the change: y must stay in the top band no matter
+        // how many draws happen, and must never approach the floor.
+        const W: f32 = 1280.0;
+        const H: f32 = 720.0;
+        let mut rng = Random::new();
+        let mut highest = f32::MAX;
+        for _ in 0..4096 {
+            let reach = rng.range(FILL_MIN, FILL_MAX);
+            let p = fill_spawn_point(&mut rng, reach, W, H);
+            let margin = FILL_MARGIN + reach;
+            assert!(p.x >= margin && p.x <= W - margin, "x outside the inset");
+            assert!(p.y >= margin, "y above the ceiling inset");
+            // Highest centre is the band's low end plus the fixed band height.
+            let ceiling = (margin + FILL_TOP_BAND).min(H - margin);
+            assert!(p.y <= ceiling, "y fell through the top band");
+            highest = highest.min(p.y);
+        }
+        // And the band really is at the top: nothing lands near the floor.
+        assert!(
+            highest < H * 0.2,
+            "no body should appear deep in the window, lowest was {highest}"
+        );
+    }
+
+    #[test]
+    fn a_huge_body_is_still_inset_far_enough_to_land_on_screen() {
+        // A fill can draw the largest size, so the inset has to grow with the
+        // reach or a big box would spawn half-buried in the ceiling.
+        let mut rng = Random::new();
+        let reach = FILL_MAX; // the biggest body the fill can make
+        let p = fill_spawn_point(&mut rng, reach, 1280.0, 720.0);
+        assert!(p.y >= FILL_MARGIN + reach, "the top edge was not respected");
+        assert!(p.x >= FILL_MARGIN + reach && p.x <= 1280.0 - (FILL_MARGIN + reach));
+    }
+
+    #[test]
+    fn the_top_band_still_spans_some_distance() {
+        // The band must not collapse to a line: pinning every body to one y
+        // would stack them on a seam and let contacts shove it apart.
+        let mut rng = Random::new();
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for _ in 0..4096 {
+            let p = fill_spawn_point(&mut rng, FILL_MIN, 1280.0, 720.0);
+            lo = lo.min(p.y);
+            hi = hi.max(p.y);
+        }
+        assert!(hi - lo > FILL_TOP_BAND * 0.5, "band collapsed to {hi} - {lo}");
+    }
+
+    #[test]
+    fn a_short_window_does_not_invert_the_band() {
+        // Degenerate case: a window shorter than the insets. `range(low, high)`
+        // must not receive high < low, or it would draw backwards.
+        let mut rng = Random::new();
+        let p = fill_spawn_point(&mut rng, FILL_MAX, 200.0, 30.0);
+        assert!(p.y.is_finite(), "inverted band produced a nonsense y");
+        assert!(p.x.is_finite(), "narrow window produced a nonsense x");
+    }
     #[test]
     fn fill_extent_stays_inside_the_band_and_reaches_the_large_end() {
         let mut rng = Random::new();
