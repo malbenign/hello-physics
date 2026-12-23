@@ -13,7 +13,7 @@
 
 use crate::engine::TICK;
 use crate::input::{FUSE_DARK, FUSE_FLASHES, FUSE_LIT, FUSE_TOTAL, Input};
-use crate::messages::{Command, Shape, Snapshot};
+use crate::messages::{Command, EntityId, Shape, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -82,6 +82,66 @@ pub fn fuse_lit(progress: f32) -> bool {
         start += dur;
     }
     false
+}
+
+/// The grey ramp an uncontrolled body's shade is drawn from.
+///
+/// Two anchors rather than a fixed palette, so the ramp is continuous instead
+/// of a list a body's slot index would step through visibly. `SHADE_LIGHT` is
+/// the bright end — where the old flat grey sat — and `SHADE_DARK` the dim
+/// end. Neither is near the background, which is what keeps an uncontrolled
+/// body readable while the controlled one still stands out.
+const SHADE_LIGHT: f32 = 0.82;
+const SHADE_DARK: f32 = 0.34;
+
+/// The shade of grey an uncontrolled body is drawn in.
+///
+/// Derived from the body's handle rather than drawn from a random stream, and
+/// that is the whole design. A shade has to be STABLE: redrawn at random each
+/// frame, a body would strobe, and a body whose shade drifted with the frame
+/// count would read as a different body. Hashing the handle gives a value
+/// that differs per body and stays put for as long as that body lives, with
+/// no cache, no lookup table, and nothing for the draw loop to keep in sync.
+///
+/// The handle is hashed rather than used directly because slot indices are
+/// handed out densely — `index` alone would walk the ramp in order, so the
+/// first few bodies would land on nearly the same shade and the variety would
+/// only arrive much later. A hash spreads a dense run across the whole range,
+/// which is the point of having several shades at all.
+///
+/// Appearance is the renderer's own vocabulary: the snapshot carries shape and
+/// motion, never colour, so nothing crosses the boundary to support this.
+///
+/// The mixing is its own rather than `RandomState`, and that is a correction
+/// worth recording. The obvious implementation reached for
+/// `RandomState::new().build_hasher()` — the same source `crate::input::Random`
+/// uses for the fill's positions — and that is WRONG here. `RandomState` keys
+/// are random PER INSTANCE, so every call got a different key and the same
+/// body came back a different shade each time it was drawn. That is fine for
+/// positions, which are meant to vary, and fatal for a shade, which must not.
+/// A value that has to be stable needs a hash with no secret in it.
+fn grey_shade(id: EntityId) -> Color {
+    // FNV-1a: a fixed mixing function, no seed, no state. Deterministic by
+    // construction, so a body's shade is the same on every frame and in every
+    // process — which is the property that makes it read as the body's own
+    // colour rather than as noise.
+    const PRIME: u32 = 0x0100_0193;
+    let mut h: u32 = 0x811C_9DC5;
+    for word in [id.index, id.generation] {
+        h ^= word;
+        h = h.wrapping_mul(PRIME);
+    }
+    // More mixing before the narrow-down: the last multiplication leaves the
+    // low bits better distributed than the high ones for this input shape, and
+    // a second round keeps both halves of the ramp populated.
+    h ^= h >> 15;
+    h = h.wrapping_mul(PRIME);
+    h ^= h >> 13;
+
+    // Normalise to `0.0..=1.0`.
+    let t = (h as f32) / (u32::MAX as f32);
+    let level = SHADE_DARK + (SHADE_LIGHT - SHADE_DARK) * t;
+    Color::new(level, level, level, 1.0)
 }
 
 /// Draw the help overlay: a dimmed veil, a title, the controls list, and
@@ -318,10 +378,15 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
                     draw_line(pos.x, pos.y, target.x, target.y, thickness, RED);
                 }
-                // The controlled body stands out; the rest recede.
-                // Control is renderer-side knowledge derived in
+                // The controlled body stands out; the rest recede into a spread
+                // of greys, each body keeping its own shade for as long as it
+                // lives. Control is renderer-side knowledge derived in
                 // `crate::input` — the engine snapshot stays policy-free.
-                let mut color = if Some(e.id) == controlled { SKYBLUE } else { LIGHTGRAY };
+                let mut color = if Some(e.id) == controlled {
+                    SKYBLUE
+                } else {
+                    grey_shade(e.id)
+                };
 
                 // A body whose fuse is burning flashes red instead, over its
                 // control colour. The progress comes from input, which owns
@@ -500,4 +565,111 @@ mod tests {
         // is what makes the final flash read as the beat before the blast.
         assert_eq!(falls, FUSE_FLASHES.len(), "expected a fall per flash");
     }
+
+    // --- Body shades ------------------------------------------------------
+    //
+    // Uncontrolled bodies are drawn in a spread of greys, each derived from
+    // the body's handle. Two properties have to hold for that to read as
+    // "bodies" rather than "flicker", and both are testable without a window
+    // because `grey_shade` is a pure function of its input.
+
+    const A: EntityId = EntityId { index: 0, generation: 0 };
+    const B: EntityId = EntityId { index: 1, generation: 0 };
+    const C: EntityId = EntityId { index: 2, generation: 0 };
+
+    /// The grey level of a colour — its red channel, which is the level.
+    fn level(c: Color) -> f32 {
+        c.r
+    }
+
+    #[test]
+    fn a_shade_is_stable_for_a_given_body() {
+        // The property that matters most: the same body must not change colour
+        // between frames. A shade redrawn per frame would make the world
+        // strobe, and a body whose shade drifted would read as a different
+        // body. Nothing is cached, so stability comes entirely from the input
+        // being fixed — which is what this pins down.
+        for _ in 0..100 {
+            assert_eq!(level(grey_shade(B)), level(grey_shade(B)));
+        }
+    }
+
+    #[test]
+    fn bodies_get_different_shades_not_one_flat_grey() {
+        // The whole point of the change: three bodies should not all be the
+        // same grey. Hashing rather than using the raw index is what buys this
+        // — a dense run of indices has to land spread across the ramp.
+        let shades: Vec<f32> = [A, B, C].iter().map(|id| level(grey_shade(*id))).collect();
+        // Counted by sorting rather than hashing: `f32` is neither `Eq` nor
+        // `Hash`, and a float equality check would be the wrong tool anyway.
+        let mut sorted = shades.clone();
+        sorted.sort_by(f32::total_cmp);
+        let distinct = sorted.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+        assert!(
+            distinct > 1,
+            "the shades must differ between bodies, got {shades:?}"
+        );
+    }
+
+    #[test]
+    fn shades_stay_inside_the_grey_ramp() {
+        // Every body must stay readable and must not collide with the
+        // background or with the controlled body's blue. A shade outside the
+        // ramp would either vanish into `clear_background` or shout.
+        for index in 0..200u32 {
+            let id = EntityId { index, generation: index % 4 };
+            let l = level(grey_shade(id));
+            assert!(
+                (SHADE_DARK..=SHADE_LIGHT).contains(&l),
+                "{id:?} shaded outside the ramp: {l}"
+            );
+        }
+    }
+
+    #[test]
+    fn shades_are_really_grey() {
+        // One channel, equal in all three: a tinted "grey" would read as a
+        // different body kind rather than as the same kind at another shade.
+        for index in 0..50u32 {
+            let c = grey_shade(EntityId { index, generation: 0 });
+            assert_eq!(c.r, c.g);
+            assert_eq!(c.g, c.b);
+            assert_eq!(c.a, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_recycled_slot_gets_a_different_shade() {
+        // Slots are reused with a bumped generation, so a successor is a
+        // different body as far as the renderer is concerned — and a different
+        // shade is the visible confirmation that it is. Hashing the generation
+        // is what makes this hold; index alone would repeat the old body's
+        // shade on its successor.
+        let old = EntityId { index: 5, generation: 0 };
+        let successor = EntityId { index: 5, generation: 1 };
+        assert_ne!(
+            level(grey_shade(old)),
+            level(grey_shade(successor)),
+            "a recycled slot should not keep its predecessor's shade"
+        );
+    }
+
+    #[test]
+    fn the_ramp_spreads_across_a_dense_run_of_slots() {
+        // A dense run of indices is what the arena actually hands out, and the
+        // reason for hashing rather than using the index directly: without the
+        // hash, consecutive bodies would land on nearly the same shade and the
+        // variety would only arrive much later.
+        let levels: Vec<f32> = (0..40u32)
+            .map(|i| level(grey_shade(EntityId { index: i, generation: 0 })))
+            .collect();
+        let span = levels.iter().fold(f32::MIN, |a, b| a.max(*b))
+            - levels.iter().fold(f32::MAX, |a, b| a.min(*b));
+        let ramp = SHADE_LIGHT - SHADE_DARK;
+        assert!(
+            span > ramp * 0.5,
+            "consecutive slots should spread across more than half the ramp, got span {span} of {ramp}"
+        );
+    }
 }
+
