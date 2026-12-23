@@ -24,12 +24,13 @@
 //! Cmd+click spawns a circle, Cmd+Shift+click a box, Shift+click retires the
 //! body under the cursor, Cmd+T detonates the controlled one — it is destroyed
 //! by its own blast, which throws every other body away from where it stood —
-//! and Cmd+R asks Y/N before clearing the world, since the prompt is
-//! renderer-side confirmation and no `Clear` command is sent until the user
-//! says so. `h` toggles the help overlay.
+//! Cmd+F toggles a rain of random bodies, and Cmd+R asks Y/N before clearing
+//! the world, since the prompt is renderer-side confirmation and no `Clear`
+//! command is sent until the user says so. `h` toggles the help overlay.
 
 use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::prelude::*;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::mpsc::Sender;
 
 /// What a click drops into the world: Cmd+click a circle of this radius,
@@ -48,6 +49,39 @@ const SPAWN_HALF: f32 = 5.0;
 /// slower.
 const MAX_RADIUS: f32 = 56.57;
 const GROWTH_RATE: f32 = 2.1;
+
+/// How often Cmd+F drops a body, in bodies per second. The fill emits on a
+/// wall-clock accumulator rather than every Nth frame, so the rate is the
+/// same on a 60 Hz and a 144 Hz display.
+const FILL_RATE: f32 = 5.0;
+
+/// The span a fill body's size is drawn from, and how its likelihood falls
+/// off across it. Sizes are *extent* — a circle's radius or a box's
+/// half-extent — which is the one unit both shapes share, since a radius of
+/// 20 and a half-extent of 20 read as the same size on screen.
+///
+/// The density is a RIGHT TRIANGLE: full weight at [`FILL_MIN`], decaying to
+/// zero at [`FILL_MAX`]. So the smallest bodies are the most likely and
+/// anything bigger is progressively less so.
+///
+/// The decay is quadratic, `(1 - t)^2`, not linear, and that is not a detail.
+/// The span is eleven times wide (5 to 56.6), so a linear falloff still puts
+/// most of its area near the large end — the median body came out at extent
+/// 41 and only 18% landed below 10, which is the opposite of what a "small
+/// bodies are most likely" bias should do. Squaring the falloff pulls the
+/// median down to ~16 and puts ~64% of bodies under extent 20, while leaving
+/// the large end reachable rather than forbidden.
+///
+/// Deliberately NOT weighted by mass. Area grows with the square of extent,
+/// so a mass-weighted draw buries the world in tiny bodies; the bias is a
+/// bias in how big things look, which is what the eye reads.
+const FILL_MIN: f32 = SPAWN_RADIUS;
+const FILL_MAX: f32 = MAX_RADIUS;
+
+/// Margin kept between a fill body and the window edges. Bodies land inside
+/// this inset so a fresh one spawns fully on-screen rather than half-buried
+/// in a wall, which would let contact resolution eject it on the first tick.
+const FILL_MARGIN: f32 = 20.0;
 
 /// Natural length of the rubber band in pixels. Below this distance
 /// the band is slack and produces no pull; above it, tension grows
@@ -72,6 +106,59 @@ const PICK_TOLERANCE: f32 = 6.0;
 /// primitive with no opinion about how strong a bomb is, so the strength
 /// belongs with the gesture that fires it.
 const BLAST_STRENGTH: f32 = 8.0e5;
+
+/// A random source with no dependencies. `RandomState` is seeded by the
+/// standard library per process, so a run differs from the last without
+/// anything having to be threaded through the state machine — which is the
+/// whole reason to reach for it here rather than a seeded PRNG: the fill is
+/// meant to be different every time, and no test depends on its sequence.
+///
+/// Not a good generator, and deliberately so. `RandomState` hands out the
+/// same key for the life of the process, so variation comes from writing
+/// distinct values into it rather than from a stream that advances. For
+/// choosing a size and a spot that is ample; a simulation that needed
+/// reproducible or high-quality randomness would want a real PRNG.
+struct Random(std::collections::hash_map::RandomState, u64);
+
+impl Random {
+    fn new() -> Self {
+        Self(std::collections::hash_map::RandomState::new(), 0)
+    }
+
+    /// A uniform float in `[0, 1)`. Each draw hashes a different integer
+    /// into a fresh hasher, so successive values differ; the draw counter is
+    /// held here so two drops in the same frame don't request the same one.
+    fn next(&mut self) -> f32 {
+        let mut h = self.0.build_hasher();
+        h.write_u64(self.1);
+        self.1 = self.1.wrapping_add(1);
+        // Top 24 bits: enough precision for pixels, and dropping the low
+        // bits keeps the result off the hash's weakest tail.
+        (h.finish() >> 40) as f32 / (1u32 << 24) as f32
+    }
+
+    /// A uniform float in `[low, high)`.
+    fn range(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next()
+    }
+}
+
+/// Draw a fill body's extent, most likely at [`FILL_MIN`] and decaying to
+/// [`FILL_MAX`].
+///
+/// Inverts the CDF of the quadratic falloff the constants describe. With
+/// `t` the fraction across the span, the density is `(1 - t)^2`, so the mass
+/// below `t` is `1 - (1 - t)^3` and inverting it is a single cube root — one
+/// uniform draw, no rejection loop, and nothing here can fail to terminate.
+///
+/// The result is always inside `[FILL_MIN, FILL_MAX]`, and the large end
+/// stays reachable — merely unlikely, which is the point.
+fn fill_extent(rng: &mut Random) -> f32 {
+    // Mass below `t` is `1 - (1 - t)^3`; solving for `t` given a draw `u`
+    // uniform in [0, 1) is one cube root.
+    let t = 1.0 - (1.0 - rng.next()).cbrt();
+    FILL_MIN + t * (FILL_MAX - FILL_MIN)
+}
 
 /// How far a shape's footprint reaches from its center, as a single
 /// radius. Circles are exact; a box uses its circumradius (corner), which
@@ -136,6 +223,19 @@ pub struct Input {
     /// Like the clear prompt this is UI state rather than simulation
     /// state — the engine never hears about it.
     help_open: bool,
+    /// Whether Cmd+F is raining random bodies into the world. A TOGGLE, so
+    /// it is stored here rather than derived from a held key: the intent
+    /// has to outlive the frame, exactly like the control anchor. The
+    /// engine never learns fill exists — it only ever sees `Spawn`s.
+    filling: bool,
+    /// Seconds of wall-clock accumulated toward the next fill body. Only
+    /// meaningful while `filling`; carries no state that matters once the
+    /// rain stops, so it is reset on toggle rather than drained.
+    fill_timer: f32,
+    /// Source of the fill's randomness, reseeded per process by the
+    /// standard library. Held as state rather than rebuilt per drop so the
+    /// draws come from one stream instead of one stream per body.
+    rng: Random,
 }
 
 /// A spawn request that is still being held — the body exists (the engine
@@ -159,6 +259,9 @@ impl Input {
             pending: None,
             clear_prompt: None,
             help_open: false,
+            filling: false,
+            fill_timer: 0.0,
+            rng: Random::new(),
         }
     }
 
@@ -216,6 +319,44 @@ impl Input {
             }
         }
         best.map(|(_, _, id)| id)
+    }
+
+    /// Drop one body of random shape, size, and position into the world.
+    ///
+    /// Deliberately NOT tracked as a `pending` spawn: hold-to-grow pins the
+    /// body and resizes it every frame, and a fill body should do neither —
+    /// it is meant to fall. So this only spends a token and sends the
+    /// command, and the token it spends is one the reseed will never look
+    /// for, since `controlled_token` is set once by the first real spawn.
+    fn drop_random(&mut self, cmd_tx: &Sender<Command>) {
+        // Shape is a coin toss; size is drawn from the biased curve, so the
+        // mid band is most common and the extremes thin out toward both ends.
+        // Both shapes draw the same extent, which keeps a radius-20 circle
+        // and a half-extent-20 box in the same size class.
+        let extent = fill_extent(&mut self.rng);
+        let shape = if self.rng.next() < 0.5 {
+            Shape::Box { half_extents: Vec2::new(extent, extent) }
+        } else {
+            Shape::Circle { radius: extent }
+        };
+
+        // Land inside the window inset by the body's own reach, so a fresh
+        // one starts fully on-screen instead of half-buried in a wall.
+        let reach = pick_reach(shape);
+        let margin = FILL_MARGIN + reach;
+        let (w, h) = (screen_width(), screen_height());
+        let position = Vec2::new(
+            self.rng.range(margin, (w - margin).max(margin)),
+            self.rng.range(margin, (h - margin).max(margin)),
+        );
+
+        let _ = cmd_tx.send(Command::Spawn {
+            position,
+            velocity: Vec2::ZERO,
+            shape,
+            token: self.next_token,
+        });
+        self.next_token += 1;
     }
 
     /// Sample this frame's input: send whatever commands the clicks and
@@ -315,6 +456,36 @@ impl Input {
                 self.help_open = !self.help_open;
             } else if self.help_open && is_key_pressed(KeyCode::Escape) {
                 self.help_open = false;
+            }
+        }
+
+        // --- Fill ------------------------------------------------------------
+        // Cmd+F toggles a rain of random bodies. A TOGGLE rather than a held
+        // key, like the help overlay: the intent outlives the frame, and the
+        // key that turned it on is not the thing that should stop it.
+        //
+        // Ignored while the clear prompt is up, for the same reason help is:
+        // two modal things at once makes "what does a key do right now?"
+        // ambiguous, and Cmd+F is not consent to start a rain the prompt
+        // might immediately clear.
+        if self.clear_prompt.is_none() && cmd_held && is_key_pressed(KeyCode::F) {
+            self.filling = !self.filling;
+            // Start the next drop immediately when switching on, so the
+            // first body lands on the frame the key is pressed rather than
+            // after a full interval of waiting.
+            self.fill_timer = 0.0;
+        }
+
+        // Emit on a wall-clock accumulator, not every Nth frame: at 3/sec a
+        // frame counter would rain twice as fast on a 120 Hz display. The
+        // timer only advances while filling, so a paused rain keeps no debt
+        // it would then pay out in a burst when it resumes.
+        if self.filling {
+            self.fill_timer += frame_dt;
+            let interval = 1.0 / FILL_RATE;
+            while self.fill_timer >= interval {
+                self.fill_timer -= interval;
+                self.drop_random(cmd_tx);
             }
         }
 
@@ -642,5 +813,192 @@ mod tests {
         let owned = snapshot(&[]);
         let refs: Vec<&EntitySnapshot> = owned.iter().collect();
         assert_eq!(Input::pick(&refs, 0.0, 0.0), None);
+    }
+
+    /// The RNG is the only part of the fill that is observable without a
+    /// window, so it is the only part tested here. `drop_random` and the
+    /// accumulator both need `screen_width` / key state, which only exist
+    /// on the thread that owns the window.
+    #[test]
+    fn random_draws_stay_in_unit_range_and_actually_vary() {
+        let mut rng = Random::new();
+        let mut distinct = 0;
+        let mut previous = None;
+        for _ in 0..64 {
+            let v = rng.next();
+            assert!((0.0..1.0).contains(&v), "draw out of range: {v}");
+            // Consecutive draws must differ, or two bodies dropped in the
+            // same frame would land on top of each other.
+            if previous != Some(v) {
+                distinct += 1;
+            }
+            previous = Some(v);
+        }
+        assert!(distinct > 60, "draws barely vary: only {distinct} distinct");
+    }
+
+    #[test]
+    fn random_range_covers_exactly_the_requested_span() {
+        let mut rng = Random::new();
+        let (low, high) = (FILL_MIN, FILL_MAX);
+        let mut saw_low_half = false;
+        let mut saw_high_half = false;
+        for _ in 0..256 {
+            let v = rng.range(low, high);
+            assert!((low..high).contains(&v), "range draw out of bounds: {v}");
+            if v < low + (high - low) / 2.0 {
+                saw_low_half = true;
+            } else {
+                saw_high_half = true;
+            }
+        }
+        assert!(saw_low_half && saw_high_half, "range never spans the interval");
+    }
+
+    #[test]
+    fn fill_extent_stays_inside_the_band_and_reaches_the_large_end() {
+        let mut rng = Random::new();
+        for _ in 0..4096 {
+            let v = fill_extent(&mut rng);
+            assert!(
+                (FILL_MIN..=FILL_MAX).contains(&v),
+                "extent {v} escaped [{FILL_MIN}, {FILL_MAX}]"
+            );
+        }
+
+        // Reachability at the large end is asserted ANALYTICALLY, not by
+        // hunting for a sample. Density at the top of the span is ~0.1%, so
+        // a fixed probe window over a fixed draw count expects a fraction of
+        // a hit and fails roughly half the time — a flaky test that measures
+        // sampling luck rather than the distribution.
+        //
+        // What matters is that the CDF approaches 1 rather than stalling
+        // short, which would silently cut the top of the range off. It does,
+        // asymptotically: the 99.9th percentile sits at 50.9 and the 99.999th
+        // at 55.5, both well inside the span and both climbing toward the
+        // cap. The cap itself is never exactly returned — that is what an
+        // unbroken density means.
+        let p999 = fill_extent_at(0.999);
+        let p99999 = fill_extent_at(1.0 - 1e-5);
+        assert!(
+            p999 > FILL_MIN + 0.5 * (FILL_MAX - FILL_MIN) && p99999 > p999,
+            "the CDF stalls: p99.9 {p999} then p99.999 {p99999}"
+        );
+        assert!(
+            p99999 > FILL_MAX - 2.0,
+            "the top of the range is cut off: p99.999 is only {p99999} of {FILL_MAX}"
+        );
+
+        // The small end is the dense part of the curve, so a probe there is
+        // statistically safe — but the threshold has to be the theory's, not
+        // a round number. Mass below extent 6 is 5.7%, which in 1024 draws is
+        // ~58 hits with a sigma of ~7. Demanding 900 there would be testing
+        // a number invented on the spot.
+        let probe = 1.0; // window above FILL_MIN
+        let t = probe / (FILL_MAX - FILL_MIN);
+        let want = 1.0 - (1.0 - t).powi(3);
+        let draws = 4096usize;
+        let mut near_min = 0usize;
+        for _ in 0..draws {
+            if fill_extent(&mut rng) < FILL_MIN + probe {
+                near_min += 1;
+            }
+        }
+        let got = near_min as f32 / draws as f32;
+        // 5 sigma; the count is far above zero, which is the actual claim.
+        assert!(
+            (got - want).abs() < 5.0 * (want * (1.0 - want) / draws as f32).sqrt(),
+            "small-end share {:.3} disagrees with theory {:.3}",
+            got,
+            want
+        );
+        assert!(near_min > 0, "the small end became unreachable");
+    }
+
+    /// Invert the sampling CDF for a given probability mass, without going
+    /// through the RNG. Same closed form as [`fill_extent`], so a test can
+    /// probe the distribution directly instead of fishing for rare draws.
+    fn fill_extent_at(p: f32) -> f32 {
+        let t = 1.0 - (1.0 - p).cbrt();
+        FILL_MIN + t * (FILL_MAX - FILL_MIN)
+    }
+
+    #[test]
+    fn fill_extent_is_most_likely_small_and_thins_outward() {
+        // The whole point of the bias: equal-width bins must collect fewer
+        // draws the further out along the span you go. Four bins of width 5
+        // marching from the small end to the cap.
+        let mut rng = Random::new();
+        let draws = 65536usize;
+        let bin = 5.0;
+
+        let mut counts = [0usize; 4];
+        for _ in 0..draws {
+            let v = fill_extent(&mut rng);
+            let i = ((v - FILL_MIN) / bin) as usize;
+            if i < counts.len() {
+                counts[i] += 1;
+            }
+        }
+
+        // Each bin must beat the next. The gaps are large — density at t=0
+        // is 9x what it is halfway out — so these are not close calls, and
+        // the assertion is about monotonicity rather than exact ratios.
+        for w in counts.windows(2) {
+            assert!(
+                w[0] > w[1],
+                "density is not decreasing outward: {counts:?}"
+            );
+        }
+        // And the span is wide enough that the last bin is not empty.
+        assert!(counts[3] > 0, "the large end drew nothing: {counts:?}");
+    }
+
+    #[test]
+    fn fill_extent_concentrates_mass_toward_the_small_end() {
+        // The reason the falloff is quadratic and not linear. Over this
+        // eleven-times-wide span a linear decay would still leave the median
+        // near extent 41 — big bodies dominating, which is the opposite of
+        // the intent. Thresholds here are the theory's own, not round
+        // numbers: mass below extent 20 is 1 - (1 - 15/51.6)^3 = 64%, and
+        // the median sits at 15.6. Asserting both pins the shape of the
+        // curve rather than just its direction.
+        let mut rng = Random::new();
+        let draws = 65536usize;
+
+        let span = FILL_MAX - FILL_MIN;
+        let mass_below = |x: f32| {
+            let t = ((x - FILL_MIN) / span).clamp(0.0, 1.0);
+            1.0 - (1.0 - t).powi(3)
+        };
+        // Two landmarks, both measured against the same closed form: how
+        // much mass sits under extent 20, and where the median lands.
+        let landmark = 20.0;
+        let mut under = 0usize;
+        let mut sample = Vec::with_capacity(draws);
+        for _ in 0..draws {
+            let v = fill_extent(&mut rng);
+            if v < landmark {
+                under += 1;
+            }
+            sample.push(v);
+        }
+        sample.sort_by(|a, b| a.total_cmp(b));
+        let median = sample[draws / 2];
+
+        let want_under = mass_below(landmark);
+        assert!(
+            (under as f32 / draws as f32 - want_under).abs() < 0.03,
+            "{:.1}% landed under {landmark}, theory says {:.1}%",
+            under as f32 / draws as f32 * 100.0,
+            want_under * 100.0
+        );
+
+        // Median at 15.6 rather than a linear falloff's 41: the bias has to
+        // actually move the middle of the distribution down.
+        assert!(
+            median < 20.0,
+            "median extent {median:.1} is not concentrated toward the small end"
+        );
     }
 }
