@@ -25,7 +25,7 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
         let mut next = Instant::now();
         let mut paused = false;
         loop {
-            // 1. Drain commands from the renderer (no blocking — try_recv)
+            // 1. Drain commands (no blocking — try_recv).
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     Command::Spawn { position, velocity, shape, token } => {
@@ -63,13 +63,13 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                 }
             }
 
-            // 2. One fixed step — unless a modal overlay has the world frozen.
+            // 2. One fixed step.
             if !paused {
                 world.step(dt, gravity, bounds);
             }
 
             // 3. Publish snapshot. try_send on a capacity-1 channel is
-            //    "latest wins": never blocks on rendering.
+            //    "latest wins": never blocks on a slow consumer.
             let _ = snap_tx.try_send(world.publish());
 
             // 4. Pace to 60 Hz
