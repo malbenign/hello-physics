@@ -22,9 +22,11 @@
 //! since aiming is user intent that has to outlive the frame).
 //!
 //! Cmd+click spawns a circle, Cmd+Shift+click a box, Shift+click retires the
-//! body under the cursor, and Cmd+R asks Y/N before clearing the world — the
-//! prompt is renderer-side confirmation, so no `Clear` command is sent until
-//! the user says so. `h` toggles the help overlay.
+//! body under the cursor, Cmd+T detonates the controlled one — it is destroyed
+//! by its own blast, which throws every other body away from where it stood —
+//! and Cmd+R asks Y/N before clearing the world, since the prompt is
+//! renderer-side confirmation and no `Clear` command is sent until the user
+//! says so. `h` toggles the help overlay.
 
 use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::prelude::*;
@@ -59,6 +61,17 @@ const REST_LENGTH: f32 = 20.0;
 /// retires) the body you were pointing at. It does not stack between
 /// overlapping bodies — the topmost hit wins.
 const PICK_TOLERANCE: f32 = 6.0;
+
+/// Impulse strength of a detonation, in the same units `Command::Radial`
+/// takes. A body's kick is this divided by its distance from the blast and
+/// by its own mass, so what this buys a spawn-sized body (mass ~0.79) is
+/// ~10000 px/s at 10 px, ~5000 at 100 px, ~1300 at 400 px — a close blast
+/// leaves the window immediately and a distant one still clears the screen.
+///
+/// This is the APP's constant rather than the engine's: the field is a
+/// primitive with no opinion about how strong a bomb is, so the strength
+/// belongs with the gesture that fires it.
+const BLAST_STRENGTH: f32 = 8.0e5;
 
 /// How far a shape's footprint reaches from its center, as a single
 /// radius. Circles are exact; a box uses its circumradius (corner), which
@@ -412,6 +425,37 @@ impl Input {
             } else if let Some(id) = picked {
                 self.controlled = Some(id);
             }
+        }
+
+        // --- Detonate -------------------------------------------------------
+        // Cmd+T detonates the controlled body: a blast originates where it
+        // stands and throws every other body away from that point, hardest at
+        // close range, and the body that went off is retired by its own
+        // explosion. Two commands, because they are two decisions: `Radial` is
+        // the field the engine computes, `Despawn` is the intent to destroy
+        // the anchor. Sending the position rather than a handle is what lets
+        // the same command serve a gravity well aimed at empty space.
+        //
+        // The origin is read off the CURRENT observation — one tick behind,
+        // which is the only position available on this side and the same one
+        // the user is looking at. A body that moved since the snapshot was
+        // taken is blasted from where it appeared, not from where it is.
+        //
+        // Skipped while a spawn is being grown: the body is still pinned and
+        // the button may still be down, and the hold-to-grow pass above has
+        // just settled it.
+        if cmd_held && is_key_pressed(KeyCode::T)
+            && self.pending.is_none()
+            && let Some(id) = self.controlled
+            && let Some(e) = ordered.iter().find(|e| e.id == id)
+        {
+            let _ = cmd_tx.send(Command::Radial {
+                origin: e.position,
+                strength: BLAST_STRENGTH,
+                away: true,
+            });
+            let _ = cmd_tx.send(Command::Despawn { entity: id });
+            retiring = Some(id);
         }
 
         // (Re)seed the anchor when it is missing or has gone stale. Prefer

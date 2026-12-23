@@ -98,6 +98,24 @@ pub enum Command {
         magnitude: f32,
         duration: f32,
     },
+    /// Push every live body AWAY from (or, when `away` is false, TOWARDS) a
+    /// point in the world, with a kick that falls off as 1/distance and is
+    /// divided by each body's own mass, so a light body flies and a heavy one
+    /// is only shoved. This is a FIELD, not a gesture: it carries a position
+    /// rather than a handle, so it can be aimed at empty space, at a body, or
+    /// at a spot between bodies, and the same command serves a blast and a
+    /// gravity well.
+    ///
+    /// The engine derives every direction from its own arena and owns the
+    /// falloff and the mass division, because only it knows where bodies are
+    /// and how much each weighs — mass never crosses the boundary, so the
+    /// sender could not divide by it correctly even if it wanted to.
+    ///
+    /// `strength` is in impulse units; the kick a body takes is
+    /// `strength / distance / mass`. Distances under `RADIAL_MIN_DISTANCE`
+    /// are clamped so the falloff cannot run away, and a body sitting exactly
+    /// on the origin takes no kick at all — there is no direction to push it.
+    Radial { origin: Vec2, strength: f32, away: bool },
     /// Retire ONE body. Its slot goes dead and its timed force (if any)
     /// dies with it, so the body can never be lit again — an `ApplyForce`
     /// addressed to the stale handle is dropped, like every other command.

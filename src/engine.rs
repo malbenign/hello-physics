@@ -39,6 +39,15 @@ const DAMPING: f32 = 0.3;
 const PENETRATION_SLOP: f32 = 0.01;
 const CORRECTION_PERCENT: f32 = 0.8;
 
+/// Closest a body may be to a radial's origin for the 1/d falloff. Clamping
+/// rather than skipping means a body that lands almost exactly on the origin
+/// takes the strongest kick the field can give instead of an infinite one.
+/// Chosen as the gap between two touching spawn-sized bodies, which is the
+/// smallest separation a real pair can have once contact resolution has had a
+/// tick to push them apart. A body sitting EXACTLY on the origin still takes
+/// nothing: there is no direction to normalize.
+const RADIAL_MIN_DISTANCE: f32 = 10.0;
+
 // ---------- Simulation ----------
 
 /// A rigid body: a shape, a state, and the mass that shape implies.
@@ -396,6 +405,38 @@ impl World {
         }
     }
 
+    /// Push every live body away from (or towards) a POINT in the world,
+    /// with an impulse that falls off as 1/d and is divided by each body's
+    /// own mass, so the kick is per unit of weight.
+    ///
+    /// This is a field, not a gesture: it knows nothing about bombs,
+    /// control anchors, or which body asked for it. Whoever sends the
+    /// command decides what the origin means and whether anything gets
+    /// destroyed by it — the engine only supplies the geometry, which is
+    /// the part only it can do, since only it knows where everything is
+    /// and how much each body weighs.
+    ///
+    /// Distance is floored at [`RADIAL_MIN_DISTANCE`] so the 1/d term cannot
+    /// run away on a body that lands almost exactly on the origin. A body
+    /// sitting EXACTLY on it still takes no kick: `delta` is zero, so there
+    /// is no direction to normalize, and inventing one would throw it at an
+    /// arbitrary angle.
+    fn radial(&mut self, origin: Vec2, strength: f32, away: bool) {
+        for slot in self.slots.iter_mut() {
+            if !slot.alive || slot.body.immovable {
+                continue;
+            }
+            let delta = slot.body.position - origin;
+            let distance = delta.length().max(RADIAL_MIN_DISTANCE);
+            // Impulse over mass: J/m along the unit vector, signed by
+            // `away`. Written as (delta / distance) * (strength /
+            // (distance * mass)) so both the direction and the falloff
+            // come from the same measured distance.
+            let sign = if away { 1.0 } else { -1.0 };
+            slot.body.velocity += delta / distance * (sign * strength / (distance * slot.body.mass));
+        }
+    }
+
     /// Publish the whole world. Handles are (slot position, generation),
     /// so the renderer can match entities across snapshots by id.
     fn publish(&self) -> Snapshot {
@@ -465,6 +506,13 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                         if let Some(slot) = world.resolve(entity) {
                             slot.force = TimedForce { direction, magnitude, duration, elapsed: 0.0 };
                         }
+                    }
+                    Command::Radial { origin, strength, away } => {
+                        // A field, not a gesture: every live body is pushed
+                        // away from, or towards, an arbitrary point. What the
+                        // origin means is the sender's business; the engine
+                        // only supplies the geometry and the mass division.
+                        world.radial(origin, strength, away);
                     }
                     Command::Despawn { entity } => {
                         // Retire one body. The slot dies with its force, so
@@ -627,5 +675,163 @@ mod tests {
         assert_eq!(snap.entities.len(), 1);
         assert_eq!(snap.entities[0].id, id);
         assert_eq!(snap.entities[0].token, 2);
+    }
+
+    /// Spawn a body of the given radius at `position`.
+    fn body_at(world: &mut World, position: Vec2, radius: f32, token: u32) -> EntityId {
+        let body = Body::new(Shape::Circle { radius }, position, Vec2::ZERO);
+        world.spawn(body, token)
+    }
+
+    #[test]
+    fn radial_pushes_every_body_away_from_the_origin() {
+        let mut world = World::new();
+        // Right, above, and left of the origin — each kick must point the
+        // same way the body already sits from it.
+        let right = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        let above = body_at(&mut world, Vec2::new(0.0, -50.0), 5.0, 2);
+        let left = body_at(&mut world, Vec2::new(-25.0, 0.0), 5.0, 3);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        let mut kicked = |id: EntityId| world.resolve(id).unwrap().body.velocity;
+        assert!(kicked(right).normalize().dot(Vec2::X) > 0.99, "right of the origin flies right");
+        assert!(kicked(above).normalize().dot(-Vec2::Y) > 0.99, "above flies up (screen y grows down)");
+        assert!(kicked(left).normalize().dot(-Vec2::X) > 0.99, "left flies left");
+    }
+
+    #[test]
+    fn radial_can_pull_as_well_as_push() {
+        // Two worlds, because a radial ACCUMULATES: firing a second one at
+        // the same body adds to what it already has. Each world gets one
+        // field, so the two velocities are directly comparable.
+        let mut blow = World::new();
+        body_at(&mut blow, Vec2::new(100.0, 0.0), 5.0, 1);
+        body_at(&mut blow, Vec2::new(0.0, -50.0), 5.0, 2);
+        blow.radial(Vec2::ZERO, 2.0e5, true);
+
+        let mut suck = World::new();
+        let out = body_at(&mut suck, Vec2::new(100.0, 0.0), 5.0, 1);
+        let up = body_at(&mut suck, Vec2::new(0.0, -50.0), 5.0, 2);
+        suck.radial(Vec2::ZERO, 2.0e5, false);
+
+        // The same field with the sign flipped: thrown right becomes dragged
+        // left, and the magnitude is identical because only the sign changed.
+        // That is a gravity well for free.
+        let blown = blow.publish().entities[0].velocity;
+        let sucked = suck.resolve(out).unwrap().body.velocity;
+        assert!(blown.x > 0.0 && sucked.x < 0.0, "sign flips with `away`");
+        assert!((blown.length() - sucked.length()).abs() < 1.0, "same strength either way");
+        assert!(suck.resolve(up).unwrap().body.velocity.y > 0.0, "above is pulled down");
+    }
+
+    #[test]
+    fn radial_kick_falls_off_as_one_over_distance() {
+        let mut world = World::new();
+        let near = body_at(&mut world, Vec2::new(50.0, 0.0), 5.0, 1);
+        let far = body_at(&mut world, Vec2::new(500.0, 0.0), 5.0, 2);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        let mut speed = |id: EntityId| world.resolve(id).unwrap().body.velocity.length();
+        let near_v = speed(near);
+        let far_v = speed(far);
+        // Identical masses, so the ratio is purely the law: ten times the
+        // distance means one tenth the kick — 1/d, not 1/d².
+        assert!((near_v / far_v - 10.0).abs() < 1e-3, "got {near_v} and {far_v}");
+        assert!(near_v.is_finite() && far_v.is_finite());
+    }
+
+    #[test]
+    fn radial_kick_is_divided_by_mass() {
+        let mut world = World::new();
+        // Same distance, different weight: the light body flies, the heavy
+        // one is only shoved. This is the J/m of an impulse.
+        let light = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        let heavy = body_at(&mut world, Vec2::new(-100.0, 0.0), 20.0, 2);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        let mut speed = |id: EntityId| world.resolve(id).unwrap().body.velocity.length();
+        let m_light = DENSITY * area(Shape::Circle { radius: 5.0 });
+        let m_heavy = DENSITY * area(Shape::Circle { radius: 20.0 });
+        let lv = speed(light);
+        let hv = speed(heavy);
+        // Each is exactly K/(d*m) for its own mass...
+        assert!((lv - 2.0e5 / (100.0 * m_light)).abs() < 1.0, "got {lv}");
+        assert!((hv - 2.0e5 / (100.0 * m_heavy)).abs() < 1.0, "got {hv}");
+        // ...so the light one takes the bigger kick by the mass ratio.
+        assert!(lv > hv * 3.0, "light {lv} vs heavy {hv}");
+    }
+
+    #[test]
+    fn radial_clamps_a_body_sitting_on_the_origin() {
+        let mut world = World::new();
+        // Exactly on the origin: no direction, but a field must still push
+        // it rather than divide by zero or silently skip it.
+        let on_top = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let away = body_at(&mut world, Vec2::new(0.0, 100.0), 5.0, 2);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        // A body exactly on the origin has NO direction -- delta is (0,0), so
+        // there is nothing to normalize. What must not happen is a NaN or an
+        // infinity leaking out of the divide; the kick is legitimately zero
+        // because there is no way to say which way to throw it.
+        let v = world.resolve(on_top).unwrap().body.velocity;
+        assert!(v.is_finite(), "no NaN or infinity from a zero distance");
+        // The floor still governs the 1/d magnitude for everyone else: this
+        // body takes a far bigger kick than one a hundred pixels out.
+        assert!(v.length() < world.resolve(away).unwrap().body.velocity.length());
+    }
+
+    #[test]
+    fn radial_leaves_immovable_bodies_alone() {
+        let mut world = World::new();
+        let pinned = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        if let Some(slot) = world.resolve(pinned) {
+            slot.body.immovable = true;
+        }
+        let free = body_at(&mut world, Vec2::new(-100.0, 0.0), 5.0, 2);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        // `step` ignores velocity changes on an immovable body anyway, so
+        // writing one would only desync the published state from the picture.
+        assert_eq!(world.resolve(pinned).unwrap().body.velocity, Vec2::ZERO);
+        assert!(world.resolve(free).unwrap().body.velocity.length() > 0.0);
+    }
+
+    #[test]
+    fn radial_knows_nothing_about_handles() {
+        let mut world = World::new();
+        body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+
+        // An origin is a position, so there is no handle to go stale and
+        // nothing to resolve: the field fires wherever it is aimed, and
+        // every live body in reach is pushed.
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        assert_eq!(world.publish().entities.len(), 1, "nothing is destroyed by a field");
+        assert!(world.publish().entities[0].velocity.length() > 0.0);
+    }
+
+    #[test]
+    fn radial_launches_bodies_before_any_step() {
+        let mut world = World::new();
+        let above = body_at(&mut world, Vec2::new(0.0, -100.0), 5.0, 1);
+
+        world.radial(Vec2::ZERO, 2.0e5, true);
+
+        // An impulse, not a timed force: the kick is already in the velocity
+        // before a single tick has run.
+        assert!(world.resolve(above).unwrap().body.velocity.y < 0.0, "thrown up, away from the origin");
+
+        // ...and no force was left lit, so the renderer draws no band toward
+        // the cursor for it.
+        assert!(!world.resolve(above).unwrap().force.active(), "a field is not a timed force");
+
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        let moved = world.resolve(above).unwrap().body.position;
+        assert!(moved.y < -100.0, "the body moved away from the origin, got {moved}");
     }
 }

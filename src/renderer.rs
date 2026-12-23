@@ -46,12 +46,13 @@ fn activate_app() {}
 
 /// The controls list the `h` overlay shows. One entry per gesture, key on
 /// the left and what it does on the right, so the two columns line up.
-const HELP_LINES: [(&str, &str); 8] = [
+const HELP_LINES: [(&str, &str); 9] = [
     ("CLICK", "control the body under the cursor"),
     ("HOLD", "thrust toward the cursor"),
     ("CMD + CLICK", "spawn a circle (hold to grow it)"),
     ("CMD + SHIFT + CLICK", "spawn a box"),
     ("SHIFT + CLICK", "despawn the body under the cursor"),
+    ("CMD + T", "detonate: the body goes, everything else flies"),
     ("CMD + R", "clear the world (asks first)"),
     ("H", "show or hide this help"),
     ("CMD + W", "quit"),
