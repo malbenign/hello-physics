@@ -1,0 +1,368 @@
+//! The generational arena: `Slot`, `World`, and the simulation step.
+
+use crate::messages::{EntityId, EntitySnapshot, Snapshot};
+use macroquad::math::Vec2;
+
+use super::body::{Body, TimedForce};
+use super::collision::collide_pair;
+use super::{CORRECTION_PERCENT, PENETRATION_SLOP, RADIAL_MIN_DISTANCE, RESTITUTION};
+
+/// One slot in the arena. A dead slot keeps its generation; recycling
+/// bumps it, which is what makes stale `EntityId`s fail to resolve
+/// instead of hitting the slot's new occupant.
+pub struct Slot {
+    pub generation: u32,
+    pub alive: bool,
+    pub body: Body,
+    pub force: TimedForce,
+    /// Client-chosen correlation label, echoed verbatim in snapshots.
+    /// The engine stores and copies it, never reads it.
+    pub token: u32,
+}
+
+/// The world: an arena of slots, owned exclusively by the physics thread.
+/// Outside observers only ever see `EntityId` names and `Snapshot`s.
+pub struct World {
+    pub slots: Vec<Slot>,
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// Mint a handle: reuse a dead slot (bumping its generation) or
+    /// append a new one. `token` is the client's correlation label for
+    /// this request — stored only so snapshots can echo it back.
+    pub fn spawn(&mut self, body: Body, token: u32) -> EntityId {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if !slot.alive {
+                slot.generation += 1;
+                slot.alive = true;
+                slot.body = body;
+                slot.force = TimedForce::inert();
+                slot.token = token;
+                return EntityId { index: index as u32, generation: slot.generation };
+            }
+        }
+        self.slots.push(Slot { generation: 0, alive: true, body, force: TimedForce::inert(), token });
+        EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
+    }
+
+    /// Retire one body. The slot goes dead and KEEPS its generation.
+    pub fn despawn(&mut self, entity: EntityId) {
+        if let Some(slot) = self.resolve(entity) {
+            slot.alive = false;
+            slot.force = TimedForce::inert();
+        }
+    }
+
+    /// Retire every body at once — the world, reset.
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.alive = false;
+            slot.force = TimedForce::inert();
+        }
+    }
+
+    /// Resolve a handle against authoritative state.
+    pub fn resolve(&mut self, id: EntityId) -> Option<&mut Slot> {
+        self.slots
+            .get_mut(id.index as usize)
+            .filter(|s| s.alive && s.generation == id.generation)
+    }
+
+    /// One fixed step for every live body.
+    pub fn step(&mut self, dt: f32, gravity: Vec2, bounds: Option<(f32, f32)>) {
+        for slot in self.slots.iter_mut() {
+            if !slot.alive {
+                continue;
+            }
+            if slot.body.immovable {
+                continue;
+            }
+            let mut accel = gravity;
+            if slot.force.active() {
+                accel += slot.force.acceleration(slot.body.mass);
+                slot.force.elapsed += dt;
+            }
+            slot.body.step(accel, dt);
+        }
+        self.collide();
+        for slot in self.slots.iter_mut() {
+            if slot.alive && !slot.body.immovable {
+                slot.body.bounce(bounds);
+            }
+        }
+    }
+
+    fn collide(&mut self) {
+        let n = self.slots.len();
+        for i in 0..n {
+            if !self.slots[i].alive {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if !self.slots[j].alive {
+                    continue;
+                }
+                let mut a = self.slots[i].body;
+                let mut b = self.slots[j].body;
+                let Some(contact) = collide_pair(a.shape, a.position, b.shape, b.position) else {
+                    continue;
+                };
+
+                let inv_a = a.inv_mass();
+                let inv_b = b.inv_mass();
+                let closing = (b.velocity - a.velocity).dot(contact.normal);
+                if closing < 0.0 {
+                    let impulse = contact.normal * (-(1.0 + RESTITUTION) * closing / (inv_a + inv_b));
+                    a.velocity -= impulse * inv_a;
+                    b.velocity += impulse * inv_b;
+                }
+
+                let shift = contact.normal
+                    * ((contact.depth - PENETRATION_SLOP).max(0.0) * CORRECTION_PERCENT / (inv_a + inv_b));
+                a.position -= shift * inv_a;
+                b.position += shift * inv_b;
+
+                self.slots[i].body = a;
+                self.slots[j].body = b;
+            }
+        }
+    }
+
+    /// Push every live body away from (or towards) a POINT.
+    pub fn radial(&mut self, origin: Vec2, strength: f32, away: bool) {
+        for slot in self.slots.iter_mut() {
+            if !slot.alive || slot.body.immovable {
+                continue;
+            }
+            let delta = slot.body.position - origin;
+            let distance = delta.length().max(RADIAL_MIN_DISTANCE);
+            let sign = if away { 1.0 } else { -1.0 };
+            slot.body.velocity += delta / distance * (sign * strength / (distance * slot.body.mass));
+        }
+    }
+
+    /// Publish the whole world.
+    pub fn publish(&self) -> Snapshot {
+        Snapshot {
+            entities: self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.alive)
+                .map(|(index, s)| EntitySnapshot {
+                    id: EntityId { index: index as u32, generation: s.generation },
+                    shape: s.body.shape,
+                    position: s.body.position,
+                    velocity: s.body.velocity,
+                    force_active: s.force.active(),
+                    token: s.token,
+                })
+                .collect(),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::Shape;
+    use super::super::body::area;
+    use super::super::DENSITY;
+
+    fn probe(world: &mut World, token: u32) -> EntityId {
+        let body = Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO);
+        world.spawn(body, token)
+    }
+
+    #[test]
+    fn despawn_retires_one_body_and_leaves_the_rest() {
+        let mut world = World::new();
+        let a = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 1);
+        let b = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 2);
+        let c = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 3);
+        world.despawn(b);
+        assert!(world.resolve(b).is_none());
+        assert!(world.resolve(a).is_some());
+        assert!(world.resolve(c).is_some());
+        assert_eq!(world.publish().entities.len(), 2);
+    }
+
+    #[test]
+    fn despawn_kills_the_force_with_the_body() {
+        let mut world = World::new();
+        let id = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 1);
+        if let Some(slot) = world.resolve(id) {
+            slot.force = TimedForce { direction: Vec2::Y, magnitude: 100.0, duration: 5.0, elapsed: 0.0 };
+            assert!(slot.force.active());
+        }
+        world.despawn(id);
+        assert!(world.resolve(id).is_none());
+    }
+
+    #[test]
+    fn despawning_twice_is_harmless() {
+        let mut world = World::new();
+        let id = probe(&mut world, 1);
+        world.despawn(id);
+        world.despawn(id);
+        assert!(world.resolve(id).is_none());
+        assert!(world.publish().entities.is_empty());
+    }
+
+    #[test]
+    fn stale_handles_are_ignored_by_both_commands() {
+        let mut world = World::new();
+        probe(&mut world, 1);
+        let ghost = EntityId { index: 42, generation: 0 };
+        world.despawn(ghost);
+        world.clear();
+        assert!(world.resolve(ghost).is_none());
+        assert!(world.publish().entities.is_empty());
+    }
+
+    #[test]
+    fn clear_empties_the_world_in_one_call() {
+        let mut world = World::new();
+        for token in 0..5 {
+            let body = Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO);
+            world.spawn(body, token);
+        }
+        assert_eq!(world.publish().entities.len(), 5);
+        world.clear();
+        assert!(world.publish().entities.is_empty());
+        assert_eq!(world.slots.len(), 5);
+        assert!(world.slots.iter().all(|s| !s.alive));
+    }
+
+    #[test]
+    fn clear_leaves_handles_unresolvable() {
+        let mut world = World::new();
+        let before = probe(&mut world, 1);
+        world.clear();
+        assert!(world.resolve(before).is_none());
+        let after = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 2);
+        assert!(world.resolve(before).is_none());
+        assert!(world.resolve(after).is_some());
+    }
+
+    #[test]
+    fn spawn_after_clear_is_a_normal_body() {
+        let mut world = World::new();
+        probe(&mut world, 1);
+        world.clear();
+        let id = world.spawn(Body::new(Shape::Box { half_extents: Vec2::new(5.0, 5.0) }, Vec2::ZERO, Vec2::ZERO), 2);
+        let snap = world.publish();
+        assert_eq!(snap.entities.len(), 1);
+        assert_eq!(snap.entities[0].id, id);
+        assert_eq!(snap.entities[0].token, 2);
+    }
+    fn body_at(world: &mut World, position: Vec2, radius: f32, token: u32) -> EntityId {
+        let body = Body::new(Shape::Circle { radius }, position, Vec2::ZERO);
+        world.spawn(body, token)
+    }
+
+    #[test]
+    fn radial_pushes_every_body_away_from_the_origin() {
+        let mut world = World::new();
+        let right = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        let above = body_at(&mut world, Vec2::new(0.0, -50.0), 5.0, 2);
+        let left = body_at(&mut world, Vec2::new(-25.0, 0.0), 5.0, 3);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        let mut kicked = |id: EntityId| world.resolve(id).unwrap().body.velocity;
+        assert!(kicked(right).normalize().dot(Vec2::X) > 0.99);
+        assert!(kicked(above).normalize().dot(-Vec2::Y) > 0.99);
+        assert!(kicked(left).normalize().dot(-Vec2::X) > 0.99);
+    }
+
+    #[test]
+    fn radial_can_pull_as_well_as_push() {
+        let mut blow = World::new();
+        body_at(&mut blow, Vec2::new(100.0, 0.0), 5.0, 1);
+        body_at(&mut blow, Vec2::new(0.0, -50.0), 5.0, 2);
+        blow.radial(Vec2::ZERO, 2.0e5, true);
+        let mut suck = World::new();
+        let out = body_at(&mut suck, Vec2::new(100.0, 0.0), 5.0, 1);
+        let up = body_at(&mut suck, Vec2::new(0.0, -50.0), 5.0, 2);
+        suck.radial(Vec2::ZERO, 2.0e5, false);
+        let blown = blow.publish().entities[0].velocity;
+        let sucked = suck.resolve(out).unwrap().body.velocity;
+        assert!(blown.x > 0.0 && sucked.x < 0.0);
+        assert!((blown.length() - sucked.length()).abs() < 1.0);
+        assert!(suck.resolve(up).unwrap().body.velocity.y > 0.0);
+    }
+
+    #[test]
+    fn radial_kick_falls_off_as_one_over_distance() {
+        let mut world = World::new();
+        let near = body_at(&mut world, Vec2::new(50.0, 0.0), 5.0, 1);
+        let far = body_at(&mut world, Vec2::new(500.0, 0.0), 5.0, 2);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        let mut speed = |id: EntityId| world.resolve(id).unwrap().body.velocity.length();
+        let near_v = speed(near);
+        let far_v = speed(far);
+        assert!((near_v / far_v - 10.0).abs() < 1e-3);
+        assert!(near_v.is_finite() && far_v.is_finite());
+    }
+
+    #[test]
+    fn radial_kick_is_divided_by_mass() {
+        let mut world = World::new();
+        let light = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        let heavy = body_at(&mut world, Vec2::new(-100.0, 0.0), 20.0, 2);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        let mut speed = |id: EntityId| world.resolve(id).unwrap().body.velocity.length();
+        let m_light = DENSITY * area(Shape::Circle { radius: 5.0 });
+        let m_heavy = DENSITY * area(Shape::Circle { radius: 20.0 });
+        let lv = speed(light);
+        let hv = speed(heavy);
+        assert!((lv - 2.0e5 / (100.0 * m_light)).abs() < 1.0);
+        assert!((hv - 2.0e5 / (100.0 * m_heavy)).abs() < 1.0);
+        assert!(lv > hv * 3.0);
+    }
+
+    #[test]
+    fn radial_clamps_a_body_sitting_on_the_origin() {
+        let mut world = World::new();
+        let on_top = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let away = body_at(&mut world, Vec2::new(0.0, 100.0), 5.0, 2);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        let v = world.resolve(on_top).unwrap().body.velocity;
+        assert!(v.is_finite());
+        assert!(v.length() < world.resolve(away).unwrap().body.velocity.length());
+    }
+
+    #[test]
+    fn radial_leaves_immovable_bodies_alone() {
+        let mut world = World::new();
+        let pinned = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        if let Some(slot) = world.resolve(pinned) { slot.body.immovable = true; }
+        let free = body_at(&mut world, Vec2::new(-100.0, 0.0), 5.0, 2);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        assert_eq!(world.resolve(pinned).unwrap().body.velocity, Vec2::ZERO);
+        assert!(world.resolve(free).unwrap().body.velocity.length() > 0.0);
+    }
+
+    #[test]
+    fn radial_knows_nothing_about_handles() {
+        let mut world = World::new();
+        body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 1);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        assert_eq!(world.publish().entities.len(), 1);
+        assert!(world.publish().entities[0].velocity.length() > 0.0);
+    }
+
+    #[test]
+    fn radial_launches_bodies_before_any_step() {
+        let mut world = World::new();
+        let above = body_at(&mut world, Vec2::new(0.0, -100.0), 5.0, 1);
+        world.radial(Vec2::ZERO, 2.0e5, true);
+        assert!(world.resolve(above).unwrap().body.velocity.y < 0.0);
+        assert!(!world.resolve(above).unwrap().force.active());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        let moved = world.resolve(above).unwrap().body.position;
+        assert!(moved.y < -100.0);
+    }
+}
