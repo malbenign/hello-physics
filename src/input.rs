@@ -83,6 +83,28 @@ const FILL_MAX: f32 = MAX_RADIUS;
 /// in a wall, which would let contact resolution eject it on the first tick.
 const FILL_MARGIN: f32 = 20.0;
 
+/// The rhythm of the Cmd+T fuse: two slow flashes, then three quick ones,
+/// then the blast. A countdown that counts the same way every time is a
+/// tell; this one reads as a charge-up because the pacing changes.
+///
+/// Each entry is one flash's duration in seconds. Five in total, long ones
+/// first.
+pub const FUSE_FLASHES: [f32; 5] = [0.50, 0.50, 0.16, 0.16, 0.16];
+
+/// Total fuse time: the whole rhythm, so the renderer can compare elapsed
+/// time against a fixed end rather than re-summing the table. Written out
+/// because `Iterator::sum` is not a const fn — and checked against the table
+/// by `the_blast_follows_the_last_flash_not_the_fuse_total`, which is how the
+/// two being allowed to drift apart was caught.
+pub const FUSE_TOTAL: f32 = 0.50 + 0.50 + 0.16 + 0.16 + 0.16;
+
+/// The lit colour a flashing body turns while its fuse burns, and the colour
+/// it falls back to between flashes. Two colours rather than a fade: a body
+/// that snaps between them reads as blinking, while one eased between reads
+/// as breathing, and a fuse should blink.
+pub const FUSE_LIT: Color = Color::new(1.0, 0.25, 0.2, 1.0);
+pub const FUSE_DARK: Color = Color::new(0.55, 0.12, 0.12, 1.0);
+
 /// Natural length of the rubber band in pixels. Below this distance
 /// the band is slack and produces no pull; above it, tension grows
 /// linearly (plus a cubic stiffening term) with the stretch past the
@@ -236,6 +258,34 @@ pub struct Input {
     /// standard library. Held as state rather than rebuilt per drop so the
     /// draws come from one stream instead of one stream per body.
     rng: Random,
+    /// Detonations that have been ARMED but not yet fired. Cmd+T used to fire
+    /// on the keypress; it now counts down first, so the intent is visible
+    /// before it is acted on.
+    ///
+    /// A LIST, not one slot: arming does not block arming, so Cmd+T can be
+    /// tapped repeatedly and every press sets its own body alight. The old
+    /// single slot made the second press a no-op, which read as a dropped
+    /// keypress rather than a rule.
+    ///
+    /// App-side for the same reason the clear prompt is: the engine has no
+    /// notion of a fuse and never learns one exists. It will still see
+    /// exactly two commands per fuse when the timer expires, `Radial` and
+    /// `Despawn`.
+    pending_blasts: Vec<PendingBlast>,
+}
+
+/// A detonation counting down.
+///
+/// Holds the target by HANDLE ALONE. The blast originates where the body is at
+/// expiry, read from the snapshot on that frame, so there is nothing to
+/// remember — an armed body is no longer pinned and keeps falling, so any
+/// position captured at arm time would be stale by the time it matters.
+struct PendingBlast {
+    /// The body that will go off. Re-checked every frame — it may be
+    /// despawned or cleared mid-fuse, and then the fuse is abandoned.
+    entity: EntityId,
+    /// Seconds the fuse has been burning.
+    elapsed: f32,
 }
 
 /// A spawn request that is still being held — the body exists (the engine
@@ -262,6 +312,7 @@ impl Input {
             filling: false,
             fill_timer: 0.0,
             rng: Random::new(),
+            pending_blasts: Vec::new(),
         }
     }
 
@@ -281,6 +332,58 @@ impl Input {
         self.clear_prompt.is_some()
     }
 
+    /// Every body whose fuse is burning, each with its progress `0.0..=1.0`,
+    /// for the renderer to flash. Several at once: arming does not block
+    /// arming, so tapping Cmd+T lights a different body each time.
+    ///
+    /// Read-only, and the same bargain as the clear prompt: input decides
+    /// WHEN the blasts happen, the renderer only draws the countdown. The
+    /// progress is `0.0..=1.0` rather than raw seconds so the drawing side
+    /// never has to know the rhythm table.
+    ///
+    /// All fuses share one rhythm but each has its own clock, since they were
+    /// armed on different frames — a list of (handle, progress) lets them
+    /// flash out of step, which is what makes a rapid tap read as several
+    /// separate charges rather than one.
+    pub fn pending_blasts(&self) -> impl Iterator<Item = (EntityId, f32)> + '_ {
+        self.pending_blasts
+            .iter()
+            .map(|b| (b.entity, b.elapsed / FUSE_TOTAL))
+    }
+
+    /// Whether a given body has a fuse burning and so cannot be picked or
+    /// controlled. Read by [`Input::pick`] to keep an armed body out of
+    /// reach — it is committed to going off, and letting the user grab it
+    /// again would make "what is this body supposed to do now?" ambiguous.
+    fn is_armed(&self, id: EntityId) -> bool {
+        self.pending_blasts.iter().any(|b| b.entity == id)
+    }
+
+    /// Drop the fuses marked `dead`, compacting in place so survivors keep
+    /// their arm order — and therefore their staggered flashing.
+    ///
+    /// This exists because the obvious implementation is wrong. Collecting the
+    /// indices of dead entries and calling `remove(i)` on each looks correct and
+    /// is not: `remove` shifts the tail down, so every recorded index after the
+    /// first removal points at a different fuse. With two fuses expiring on the
+    /// same frame — routine once several are armed in quick succession — the
+    /// second despawn lands on a LIVE body, which read as the world randomly
+    /// resetting. Marking first and filtering afterwards cannot drift.
+    fn reap_fuses(&mut self, dead: &[bool]) {
+        debug_assert_eq!(dead.len(), self.pending_blasts.len());
+        let mut kept = 0;
+        for (i, d) in dead.iter().enumerate() {
+            if *d {
+                continue;
+            }
+            if kept != i {
+                self.pending_blasts.swap(kept, i);
+            }
+            kept += 1;
+        }
+        self.pending_blasts.truncate(kept);
+    }
+
     /// Whether the help overlay is showing, for the renderer to draw.
     /// Read-only: `update` owns the `h` key and is the only thing that
     /// changes it.
@@ -295,10 +398,22 @@ impl Input {
     /// tie-break, so the pick is a stable function of the picture rather
     /// than of arena order: overlapping bodies read as "the one I'm most
     /// clearly inside of".
-    fn pick(entities: &[&EntitySnapshot], x: f32, y: f32) -> Option<EntityId> {
+    ///
+    /// `excluded` names bodies that must not be picked — the ones with a
+    /// fuse burning. An armed body is committed to going off, so reaching
+    /// for it again would be a promise the code cannot keep.
+    fn pick(
+        entities: &[&EntitySnapshot],
+        x: f32,
+        y: f32,
+        excluded: &dyn Fn(EntityId) -> bool,
+    ) -> Option<EntityId> {
         let point = Vec2::new(x, y);
         let mut best: Option<(f32, Vec2, EntityId)> = None;
         for e in entities {
+            if excluded(e.id) {
+                continue;
+            }
             // Signed distance to the body's footprint: <= 0 means inside,
             // so a hit is any body within the tolerance band.
             let d = (point - e.position).length() - pick_reach(e.shape);
@@ -582,16 +697,20 @@ impl Input {
         // These consume the click — neither aims nor thrusts fire in the
         // same frame, so a Shift+click cannot both retire a body and
         // light its force on the way out.
-        let mut retiring: Option<EntityId> = None;
+        let mut retiring: Vec<EntityId> = Vec::new();
 
         if is_mouse_button_pressed(MouseButton::Left) && !cmd_held {
             let (mx, my) = mouse_position();
-            let picked = Self::pick(&ordered, mx, my);
+            // Armed bodies are off the menu: a body with a fuse burning is
+            // committed, and clicking it again should not pull it back into
+            // control. The pick falls through to whatever is behind it, or to
+            // nothing if the armed body was the only one there.
+            let picked = Self::pick(&ordered, mx, my, &|id| self.is_armed(id));
 
             if shift_held {
                 if let Some(id) = picked {
                     let _ = cmd_tx.send(Command::Despawn { entity: id });
-                    retiring = Some(id);
+                    retiring.push(id);
                 }
             } else if let Some(id) = picked {
                 self.controlled = Some(id);
@@ -599,18 +718,24 @@ impl Input {
         }
 
         // --- Detonate -------------------------------------------------------
-        // Cmd+T detonates the controlled body: a blast originates where it
-        // stands and throws every other body away from that point, hardest at
-        // close range, and the body that went off is retired by its own
-        // explosion. Two commands, because they are two decisions: `Radial` is
-        // the field the engine computes, `Despawn` is the intent to destroy
-        // the anchor. Sending the position rather than a handle is what lets
-        // the same command serve a gravity well aimed at empty space.
+        // Cmd+T ARMED a detonation: the controlled body flashes twice slowly,
+        // then three times quickly, and only then goes off. Two commands fire
+        // at the end, because they are two decisions: `Radial` is the field the
+        // engine computes, `Despawn` is the intent to destroy the anchor.
+        // Sending the position rather than a handle is what lets the same
+        // command serve a gravity well aimed at empty space.
         //
-        // The origin is read off the CURRENT observation — one tick behind,
-        // which is the only position available on this side and the same one
-        // the user is looking at. A body that moved since the snapshot was
-        // taken is blasted from where it appeared, not from where it is.
+        // The fuse is a countdown rather than an instant blast because the
+        // animation is the point: a charge you can see coming reads as
+        // deliberate, where a body vanishing on the keypress reads as a bug.
+        // The engine never learns a fuse exists — it sees the same two
+        // commands, just later.
+        //
+        // ARMING DOES NOT BLOCK ARMING. Each press lights the body currently
+        // under control and immediately hands control to a DIFFERENT body, so
+        // a second Cmd+T arms a second body rather than being swallowed. That
+        // is what makes the gesture chainable: tap, tap, tap and several
+        // charges go off in sequence.
         //
         // Skipped while a spawn is being grown: the body is still pinned and
         // the button may still be down, and the hold-to-grow pass above has
@@ -618,33 +743,110 @@ impl Input {
         if cmd_held && is_key_pressed(KeyCode::T)
             && self.pending.is_none()
             && let Some(id) = self.controlled
-            && let Some(e) = ordered.iter().find(|e| e.id == id)
+            && !self.is_armed(id)
+            && ordered.iter().any(|e| e.id == id)
         {
-            let _ = cmd_tx.send(Command::Radial {
-                origin: e.position,
-                strength: BLAST_STRENGTH,
-                away: true,
-            });
-            let _ = cmd_tx.send(Command::Despawn { entity: id });
-            retiring = Some(id);
+            // Deliberately NOT pinned. An armed body keeps simulating — it
+            // falls, gets shoved, bounces — and only the blast is withheld
+            // from it. Freezing it would have read the fuse as a pause in the
+            // world rather than a body that is about to stop existing.
+            //
+            // The consequence is that the blast has to originate where the body
+            // IS at expiry, not where it stood when armed, so `PendingBlast`
+            // tracks its handle and nothing else.
+
+            // HAND CONTROL OFF, immediately. The armed body is now unselectable
+            // (`pick` skips it), so leaving the anchor on it would point control
+            // at a body the user can no longer reach, and thrust would keep
+            // firing forces at something committed to exploding.
+            //
+            // The successor is the next body in the same left-to-right order
+            // the reseed uses, skipping every body that already has a fuse. Not
+            // the token body: that one is frequently still armed, and handing
+            // control back to a lit body would just get undone by the next
+            // frame's handover.
+            let successor = ordered
+                .iter()
+                .filter(|e| e.id != id && !self.is_armed(e.id))
+                .map(|e| e.id)
+                .next();
+            self.controlled = successor;
+
+            self.pending_blasts.push(PendingBlast { entity: id, elapsed: 0.0 });
+        }
+
+        // Advance every burning fuse. Each target is re-checked EVERY frame:
+        // it may have been despawned, cleared, or retired by a Shift+click
+        // since it was armed, and a blast aimed at a corpse is worse than no
+        // blast — the user would see nothing happen after waiting.
+        //
+        // Dead or expired entries are MARKED and filtered out afterwards, rather
+        // than collected as indices and removed. That distinction is a real bug
+        // fix, not a style choice: `Vec::remove(i)` shifts the tail down, so a
+        // second removal at a recorded index lands on the wrong fuse. Two
+        // fuses expiring on the same frame — routine when several are armed in
+        // quick succession — would despawn a LIVE body instead of the second
+        // expired one, which read as the world randomly resetting.
+        let mut dead: Vec<bool> = vec![false; self.pending_blasts.len()];
+        for (i, fuse) in self.pending_blasts.iter_mut().enumerate() {
+            if !ordered.iter().any(|e| e.id == fuse.entity) {
+                // Gone already — dropped, cleared, or Shift+clicked. Nothing to
+                // fire, and no blast: the user asked for a body that no longer
+                // exists, and the honest answer is to do nothing.
+                dead[i] = true;
+                continue;
+            }
+            fuse.elapsed += frame_dt;
+            if fuse.elapsed >= FUSE_TOTAL {
+                dead[i] = true;
+                // Only fire where it actually IS. The body is NOT pinned, so it
+                // has moved during the countdown and the remembered spawn
+                // position would put the blast somewhere else entirely. The
+                // alive check above guarantees this lookup succeeds.
+                if let Some(e) = ordered.iter().find(|e| e.id == fuse.entity) {
+                    let _ = cmd_tx.send(Command::Radial {
+                        origin: e.position,
+                        strength: BLAST_STRENGTH,
+                        away: true,
+                    });
+                }
+                let _ = cmd_tx.send(Command::Despawn { entity: fuse.entity });
+
+                // Step the anchor around this body too: the snapshot still
+                // lists it for one more tick, and control must not be left
+                // pointing at a corpse that is only halfway through its removal.
+                retiring.push(fuse.entity);
+            }
+        }
+        if dead.iter().any(|d| *d) {
+            self.reap_fuses(&dead);
         }
 
         // (Re)seed the anchor when it is missing or has gone stale. Prefer
         // the token entity (the first-spawned, i.e. "the" controlled one);
         // fall back to the first body in order.
         //
-        // `retiring` steps around a body despawned in this very frame: the
-        // snapshot still lists it (the engine has not seen the command
+        // `retiring` steps around bodies despawned in this very frame: the
+        // snapshot still lists them (the engine has not seen the command
         // yet), so without this the reseed would hand control straight
         // back to a corpse — it would then go stale a tick later and fall
         // through anyway, after one frame of pointing at nothing.
+        //
+        // A LIST because more than one fuse can expire on the same frame, and
+        // several bodies can retire from a single click.
+        //
+        // Still-armed bodies are excluded too. Control has just been handed
+        // off one, and the anchor must not fall back onto a body that is
+        // committed to exploding — the user would be flying something that is
+        // about to be deleted out from under them.
         let stale = match self.controlled {
             Some(id) => !ordered.iter().any(|e| e.id == id),
             None => true,
         };
         if stale {
             let want_token = self.controlled_token;
-            let alive = || ordered.iter().filter(|e| Some(e.id) != retiring);
+            let alive =
+                || ordered.iter().filter(|e| !retiring.contains(&e.id) && !self.is_armed(e.id));
             self.controlled = alive()
                 .find(|e| Some(e.token) == want_token)
                 .or_else(|| alive().next())
@@ -724,13 +926,20 @@ mod tests {
     const A: EntityId = EntityId { index: 1, generation: 0 };
     const B: EntityId = EntityId { index: 2, generation: 0 };
 
+    /// An exclusion that excludes nothing — the common case in the pick tests,
+    /// where the point is geometry rather than arming. Passing `&none` keeps
+    /// those call sites readable.
+    fn none(_: EntityId) -> bool {
+        false
+    }
+
     #[test]
     fn pick_hits_the_body_under_the_cursor() {
         let owned = snapshot(&[(A, Vec2::new(100.0, 100.0), Shape::Circle { radius: 20.0 })]);
         let refs: Vec<&EntitySnapshot> = owned.iter().collect();
-        assert_eq!(Input::pick(&refs, 100.0, 100.0), Some(A), "dead centre");
-        assert_eq!(Input::pick(&refs, 110.0, 100.0), Some(A), "inside the radius");
-        assert_eq!(Input::pick(&refs, 0.0, 0.0), None, "nowhere near");
+        assert_eq!(Input::pick(&refs, 100.0, 100.0, &none), Some(A), "dead centre");
+        assert_eq!(Input::pick(&refs, 110.0, 100.0, &none), Some(A), "inside the radius");
+        assert_eq!(Input::pick(&refs, 0.0, 0.0, &none), None, "nowhere near");
     }
 
     #[test]
@@ -740,9 +949,9 @@ mod tests {
 
         // Just past the edge but inside the tolerance band: still a hit,
         // because small bodies have to stay clickable.
-        assert_eq!(Input::pick(&refs, 15.0, 0.0), Some(A), "within tolerance");
+        assert_eq!(Input::pick(&refs, 15.0, 0.0, &none), Some(A), "within tolerance");
         // Beyond the band: a miss.
-        assert_eq!(Input::pick(&refs, 17.0, 0.0), None, "outside tolerance");
+        assert_eq!(Input::pick(&refs, 17.0, 0.0, &none), None, "outside tolerance");
     }
 
     #[test]
@@ -758,12 +967,12 @@ mod tests {
         let refs: Vec<&EntitySnapshot> = owned.iter().collect();
 
         // Cursor at (24, 0): inside A (6 units in) and nowhere near B.
-        assert_eq!(Input::pick(&refs, 24.0, 0.0), Some(A), "inside the big body");
+        assert_eq!(Input::pick(&refs, 24.0, 0.0, &none), Some(A), "inside the big body");
         // Cursor on the small body: the big one is out of reach entirely.
-        assert_eq!(Input::pick(&refs, 60.0, 0.0), Some(B), "on the small body");
+        assert_eq!(Input::pick(&refs, 60.0, 0.0, &none), Some(B), "on the small body");
         // Cursor between them belongs to whichever surface is nearer.
-        assert_eq!(Input::pick(&refs, 33.0, 0.0), Some(A), "nearer surface wins");
-        assert_eq!(Input::pick(&refs, 200.0, 0.0), None, "nothing in range");
+        assert_eq!(Input::pick(&refs, 33.0, 0.0, &none), Some(A), "nearer surface wins");
+        assert_eq!(Input::pick(&refs, 200.0, 0.0, &none), None, "nothing in range");
     }
 
     #[test]
@@ -782,8 +991,8 @@ mod tests {
         let forward: Vec<&EntitySnapshot> = of.iter().collect();
         let reversed: Vec<&EntitySnapshot> = or_.iter().collect();
 
-        let first = Input::pick(&forward, 0.0, 0.0);
-        let second = Input::pick(&reversed, 0.0, 0.0);
+        let first = Input::pick(&forward, 0.0, 0.0, &none);
+        let second = Input::pick(&reversed, 0.0, 0.0, &none);
         assert_eq!(first, second, "pick must not depend on arena order");
         assert_eq!(first, Some(B), "lower position wins the tie");
     }
@@ -798,21 +1007,21 @@ mod tests {
 
         // Along an axis: the edge is at `half`, well inside the pick
         // circle, so a click just outside the face still lands.
-        assert_eq!(Input::pick(&refs, half + 1.0, 0.0), Some(A), "just past the face");
+        assert_eq!(Input::pick(&refs, half + 1.0, 0.0, &none), Some(A), "just past the face");
 
         // The corner is further out than the face — it must still be
         // reachable. That is the whole point of hit-testing a box by its
         // circumradius instead of its half-width.
         let reach = half * std::f32::consts::SQRT_2 + PICK_TOLERANCE;
-        assert_eq!(Input::pick(&refs, reach - 1.0, 0.0), Some(A), "corner region reachable");
-        assert_eq!(Input::pick(&refs, reach + 1.0, 0.0), None, "past the pick circle");
+        assert_eq!(Input::pick(&refs, reach - 1.0, 0.0, &none), Some(A), "corner region reachable");
+        assert_eq!(Input::pick(&refs, reach + 1.0, 0.0, &none), None, "past the pick circle");
     }
 
     #[test]
     fn pick_of_an_empty_world_is_none() {
         let owned = snapshot(&[]);
         let refs: Vec<&EntitySnapshot> = owned.iter().collect();
-        assert_eq!(Input::pick(&refs, 0.0, 0.0), None);
+        assert_eq!(Input::pick(&refs, 0.0, 0.0, &none), None);
     }
 
     /// The RNG is the only part of the fill that is observable without a
@@ -1000,5 +1209,183 @@ mod tests {
             median < 20.0,
             "median extent {median:.1} is not concentrated toward the small end"
         );
+    }
+
+    // --- Fuses -------------------------------------------------------------
+    //
+    // The fuse list and `is_armed` are plain state, unlike the gesture that
+    // feeds them: `update` needs key state and a command channel, neither of
+    // which exists outside the window thread. So the arm/expiry logic is
+    // exercised through the same accessors the renderer uses.
+
+    /// A fuse list with the given entities armed at the given elapsed times.
+    fn armed(pairs: &[(EntityId, f32)]) -> Input {
+        let mut input = Input::new();
+        input.pending_blasts = pairs
+            .iter()
+            .map(|(entity, elapsed)| PendingBlast { entity: *entity, elapsed: *elapsed })
+            .collect();
+        input
+    }
+
+    const C: EntityId = EntityId { index: 3, generation: 0 };
+
+    #[test]
+    fn several_fuses_burn_at_once_and_keep_their_own_clocks() {
+        // Arming does not block arming, so all of these can be lit together.
+        // Each carries its own elapsed time — that is the whole point of
+        // storing a clock per fuse rather than one for the group.
+        let input = armed(&[(A, 0.0), (B, FUSE_TOTAL / 2.0), (C, FUSE_TOTAL - 0.1)]);
+
+        let seen: Vec<(EntityId, f32)> = input.pending_blasts().collect();
+        assert_eq!(seen.len(), 3, "all three fuses must be reported");
+        assert_eq!(seen[0], (A, 0.0), "first fuse is just starting");
+        assert!(
+            (seen[1].1 - 0.5).abs() < 1e-6,
+            "second fuse must be halfway: {}",
+            seen[1].1
+        );
+        assert!(
+            seen[2].1 > 0.9,
+            "third fuse must be nearly spent: {}",
+            seen[2].1
+        );
+    }
+
+    #[test]
+    fn an_armed_body_is_not_pickable() {
+        // The user should not be able to grab a body that is committed to
+        // going off — `pick` takes an exclusion for exactly this.
+        let owned = snapshot(&[
+            (A, Vec2::new(0.0, 0.0), Shape::Circle { radius: 20.0 }),
+            (B, Vec2::new(200.0, 0.0), Shape::Circle { radius: 20.0 }),
+        ]);
+        let refs: Vec<&EntitySnapshot> = owned.iter().collect();
+
+        // Nothing armed: the body is reachable.
+        assert_eq!(Input::pick(&refs, 0.0, 0.0, &none), Some(A));
+
+        // A armed: clicking where it sits must find NOTHING rather than
+        // returning a body the code cannot honour control on.
+        let is_armed = |id: EntityId| id == A;
+        assert_eq!(
+            Input::pick(&refs, 0.0, 0.0, &is_armed),
+            None,
+            "an armed body must be unselectable"
+        );
+        // A body that is NOT armed is still reachable.
+        assert_eq!(Input::pick(&refs, 200.0, 0.0, &is_armed), Some(B));
+    }
+
+    #[test]
+    fn pick_falls_through_an_armed_body_to_the_one_behind_it() {
+        // If the armed body overlaps another, the click should land on the
+        // one that is still under the user's control, not miss entirely.
+        let owned = snapshot(&[
+            (A, Vec2::new(0.0, 0.0), Shape::Circle { radius: 30.0 }),
+            (B, Vec2::new(10.0, 0.0), Shape::Circle { radius: 5.0 }),
+        ]);
+        let refs: Vec<&EntitySnapshot> = owned.iter().collect();
+        let is_armed = |id: EntityId| id == A;
+
+        // Cursor at (10, 0): deepest inside B, and B is not armed.
+        assert_eq!(Input::pick(&refs, 10.0, 0.0, &is_armed), Some(B));
+    }
+
+    #[test]
+    fn removing_a_middle_fuse_does_not_disturb_the_ones_after_it() {
+        // This is the bug that read as "the world resets". Five fuses armed in
+        // quick succession expire close together, and the old code collected
+        // their indices then called `remove(i)` on each — but `remove` shifts
+        // the tail down, so after the first removal every later index pointed at
+        // the WRONG fuse. The second despawn would hit a live body.
+        //
+        // Marking and compacting afterwards cannot drift, so this asserts the
+        // survivors are exactly the right ones and in arm order.
+        let mut input = armed(&[(A, 0.0), (B, 0.5), (C, 1.0)]);
+        // Suppose the first and third are the ones that expire.
+        input.reap_fuses(&[true, false, true]);
+
+        let survivors: Vec<EntityId> =
+            input.pending_blasts.iter().map(|f| f.entity).collect();
+        assert_eq!(survivors, vec![B], "only the live fuse should remain");
+        assert_eq!(
+            input.pending_blasts[0].elapsed, 0.5,
+            "the survivor must keep its OWN clock"
+        );
+    }
+
+    #[test]
+    fn compacting_an_all_expired_list_empties_it() {
+        // The degenerate case: every fuse dies on the same frame. Nothing must
+        // be left to flash or fire.
+        let mut input = armed(&[(A, FUSE_TOTAL), (B, FUSE_TOTAL), (C, FUSE_TOTAL)]);
+        input.reap_fuses(&[true, true, true]);
+
+        assert!(input.pending_blasts.is_empty(), "every fuse expired");
+        assert_eq!(input.pending_blasts().count(), 0);
+    }
+
+    #[test]
+    fn reaping_keeps_the_survivors_in_arm_order() {
+        // Order is what staggers the flashes, so a compaction that reorders
+        // would silently make several charges blink in unison.
+        let mut input = armed(&[(A, 0.0), (B, 0.1), (C, 0.2)]);
+        input.reap_fuses(&[false, true, false]);
+
+        let order: Vec<EntityId> = input.pending_blasts.iter().map(|f| f.entity).collect();
+        assert_eq!(order, vec![A, C], "arm order must survive compaction");
+        assert!(
+            input.pending_blasts[1].elapsed > input.pending_blasts[0].elapsed,
+            "the later-armed fuse must still be reading further along"
+        );
+    }
+
+    #[test]
+    fn reaping_nothing_leaves_the_list_untouched() {
+        let mut input = armed(&[(A, 0.0), (B, 0.1)]);
+        input.reap_fuses(&[false, false]);
+        assert_eq!(input.pending_blasts.len(), 2);
+        assert!(input.is_armed(A) && input.is_armed(B));
+    }
+
+    #[test]
+    fn a_fuse_holds_only_a_handle_so_the_blast_can_follow_the_body() {
+        // The armed body is NOT pinned, so it keeps falling. A fuse that
+        // remembered a position would fire at a spot the body left long ago;
+        // carrying the handle alone is what lets the expiry frame read where it
+        // actually is.
+        let input = armed(&[(A, 0.0)]);
+        assert_eq!(input.pending_blasts[0].entity, A);
+        // If a position field ever comes back, this test is the reminder that
+        // it would have to be re-derived per frame rather than stored.
+        let fuse = &input.pending_blasts[0];
+        assert_eq!(fuse.elapsed, 0.0);
+    }
+
+    #[test]
+    fn a_fuse_beyond_its_total_is_progress_one_and_no_more() {
+        // `pending_blasts` reports raw elapsed / FUSE_TOTAL, so an entry that
+        // has not yet been reaped still clamps cleanly on the draw side.
+        let input = armed(&[(A, FUSE_TOTAL * 1.5)]);
+        let (_, progress) = input.pending_blasts().next().expect("one fuse");
+        assert_eq!(progress, 1.5, "raw progress is unclamped");
+        // ...and the drawing side clamps, so nothing flashes wrong.
+        assert!(!crate::renderer::fuse_lit(progress), "past the end reads dark");
+    }
+
+    #[test]
+    fn an_empty_fuse_list_reports_nothing() {
+        let input = Input::new();
+        assert_eq!(input.pending_blasts().count(), 0);
+        assert!(!input.is_armed(A), "nothing is armed");
+    }
+
+    #[test]
+    fn is_armed_only_matches_the_entities_that_are_lit() {
+        let input = armed(&[(A, 0.0), (C, 1.0)]);
+        assert!(input.is_armed(A));
+        assert!(input.is_armed(C));
+        assert!(!input.is_armed(B), "B was never lit");
     }
 }

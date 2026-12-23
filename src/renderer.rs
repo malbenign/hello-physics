@@ -12,7 +12,7 @@
 //! handle, which this module colors by.
 
 use crate::engine::TICK;
-use crate::input::Input;
+use crate::input::{FUSE_DARK, FUSE_FLASHES, FUSE_LIT, FUSE_TOTAL, Input};
 use crate::messages::{Command, Shape, Snapshot};
 use macroquad::prelude::*;
 use std::sync::mpsc::{Receiver, Sender};
@@ -53,11 +53,36 @@ const HELP_LINES: [(&str, &str); 10] = [
     ("CMD + SHIFT + CLICK", "spawn a box"),
     ("CMD + F", "rain random bodies (toggle)"),
     ("SHIFT + CLICK", "despawn the body under the cursor"),
-    ("CMD + T", "detonate: the body goes, everything else flies"),
+    ("CMD + T", "detonate the controlled body (repeatable)"),
     ("CMD + R", "clear the world (asks first)"),
     ("H", "show or hide this help"),
     ("CMD + W", "quit"),
 ];
+
+/// The flash the renderer draws on a body whose fuse is burning.
+///
+/// Takes the fuse's progress (`0.0..=1.0`, handed over by `crate::input`)
+/// and returns whether the body is LIT. The rhythm lives in
+/// [`crate::input::FUSE_FLASHES`]; this only walks it, so the timing table
+/// exists in exactly one place.
+///
+/// Each flash is a lit half followed by a dark half, and the split is fixed
+/// rather than eased: a body that snaps between two colours reads as
+/// blinking, while one that fades reads as breathing. A fuse should blink.
+pub fn fuse_lit(progress: f32) -> bool {
+    let elapsed = progress.clamp(0.0, 1.0) * FUSE_TOTAL;
+
+    // Walk the rhythm table until the elapsed time lands inside one flash.
+    // Its first half is lit, its second dark.
+    let mut start = 0.0;
+    for dur in FUSE_FLASHES {
+        if elapsed < start + dur {
+            return (elapsed - start) < dur * 0.5;
+        }
+        start += dur;
+    }
+    false
+}
 
 /// Draw the help overlay: a dimmed veil, a title, the controls list, and
 /// the key that dismisses it.
@@ -290,7 +315,21 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 // The controlled body stands out; the rest recede.
                 // Control is renderer-side knowledge derived in
                 // `crate::input` — the engine snapshot stays policy-free.
-                let color = if Some(e.id) == controlled { SKYBLUE } else { LIGHTGRAY };
+                let mut color = if Some(e.id) == controlled { SKYBLUE } else { LIGHTGRAY };
+
+                // A body whose fuse is burning flashes red instead, over its
+                // control colour. The progress comes from input, which owns
+                // the timer; the engine never sees a fuse.
+                //
+                // Several bodies can be alight at once — arming does not block
+                // arming — and each keeps its OWN clock, so they flash out of
+                // step rather than in unison. Collecting the progress once per
+                // entity here would be an O(n·m) scan per frame; the list is
+                // short enough that the simple lookup is fine.
+                let progress = input.pending_blasts().find(|(id, _)| *id == e.id);
+                if let Some((_, progress)) = progress {
+                    color = if fuse_lit(progress) { FUSE_LIT } else { FUSE_DARK };
+                }
                 // Draw what the engine simulated: the shape rides in the
                 // snapshot, so picture and physics can't drift apart.
                 match e.shape {
@@ -348,5 +387,109 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         }
 
         next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Elapsed time at which flash `i` begins, summed from the rhythm table.
+    fn start_of(i: usize) -> f32 {
+        FUSE_FLASHES[..i].iter().sum()
+    }
+
+    #[test]
+    fn the_rhythm_is_two_slow_flashes_then_three_quick_ones() {
+        // The shape the request asked for, asserted directly rather than by
+        // eye. Two entries at least three times the length of the last three.
+        assert_eq!(FUSE_FLASHES.len(), 5, "two slow plus three quick");
+        for &slow in &FUSE_FLASHES[..2] {
+            for &quick in &FUSE_FLASHES[2..] {
+                assert!(
+                    slow > quick * 3.0,
+                    "slow flash {slow} is not clearly slower than quick {quick}"
+                );
+            }
+        }
+        // Slow ones come first, so the charge-up eases into the blast rather
+        // than starting frantic and calming down. Checked pairwise across the
+        // split rather than as one literal comparison.
+        let split = FUSE_FLASHES.len() / 2 + 1;
+        for (a, b) in FUSE_FLASHES[..split].iter().zip(FUSE_FLASHES[split..].iter()) {
+            assert!(a >= b, "the rhythm does not start slow: {FUSE_FLASHES:?}");
+        }
+    }
+
+    #[test]
+    fn the_fuse_blinks_rather_than_fading() {
+        // Sample the middle of each flash's halves. Every flash must light up
+        // AND go dark, or it is not a blink — a body that lit for the whole
+        // fuse would just look red.
+        for (i, &dur) in FUSE_FLASHES.iter().enumerate() {
+            let start = start_of(i);
+            let half = dur * 0.5;
+            let lit_at = (start + half * 0.5) / FUSE_TOTAL;
+            let dark_at = (start + half + half * 0.5) / FUSE_TOTAL;
+            assert!(fuse_lit(lit_at), "flash {i} never lights up");
+            assert!(!fuse_lit(dark_at), "flash {i} never goes dark");
+        }
+    }
+
+    #[test]
+    fn the_fuse_starts_lit_and_ends_dark() {
+        // Opening lit tells the user the keypress registered; ending dark is
+        // what makes the final flash read as the last beat before the blast.
+        assert!(fuse_lit(0.0), "the fuse must open lit");
+        assert!(!fuse_lit(1.0), "the fuse must end dark");
+    }
+
+    #[test]
+    fn the_blast_follows_the_last_flash_not_the_fuse_total() {
+        // The blast is fired when the timer passes FUSE_TOTAL, which is the
+        // point the rhythm table runs out. If the two disagreed, the last
+        // flash would be cut short or the body would sit lit after detonating.
+        let summed: f32 = FUSE_FLASHES.iter().sum();
+        assert!(
+            (summed - FUSE_TOTAL).abs() < 1e-6,
+            "rhythm sums to {summed} but FUSE_TOTAL is {FUSE_TOTAL}"
+        );
+    }
+
+    #[test]
+    fn progress_outside_the_unit_range_is_clamped() {
+        // A frame with a huge dt, or a timer that overshot, must not panic or
+        // read as some unrelated flash. Both ends behave like the ends.
+        assert!(fuse_lit(-1.0), "negative progress clamps to the open");
+        assert!(!fuse_lit(5.0), "overshoot clamps to the end");
+    }
+
+    #[test]
+    fn every_flash_boundary_is_walked_exactly_once() {
+        // Marching elapsed time forward must produce the lit/dark alternation
+        // in order — five rises and five falls, no flash skipped and none
+        // doubled. This is what catches an off-by-one in the table walk.
+        let steps = 4000usize;
+        let mut rises = 0usize;
+        let mut falls = 0usize;
+        // Seeded UNLIT rather than from the first sample, because the fuse
+        // opens lit: starting the walk inside a lit half would miss that
+        // flash's rise and report one fewer.
+        let mut was = false;
+        for i in 0..=steps {
+            let now = fuse_lit(i as f32 / steps as f32);
+            if now && !was {
+                rises += 1;
+            }
+            if !now && was {
+                falls += 1;
+            }
+            was = now;
+        }
+        assert_eq!(rises, FUSE_FLASHES.len(), "expected one rise per flash");
+        // Falls match rises rather than trailing by one: each flash ends in
+        // its own dark half, so the last one falls too. The fuse closing dark
+        // is what makes the final flash read as the beat before the blast.
+        assert_eq!(falls, FUSE_FLASHES.len(), "expected a fall per flash");
     }
 }
