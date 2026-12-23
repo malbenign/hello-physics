@@ -9,7 +9,7 @@
 //! window, so there is no input to read on any other thread. Input is
 //! SAMPLED once per frame, at the same instant as everything else.
 
-mod fill;
+pub(crate) mod fill;
 mod fuse;
 mod pick;
 
@@ -27,7 +27,7 @@ use macroquad::prelude::*;
 use std::sync::mpsc::Sender;
 
 use fill::{fill_extent, fill_spawn_point};
-use fuse::{is_armed, reap_fuses};
+use fuse::{is_armed, reap_fuses, successor};
 use pick::pick;
 
 /// Natural length of the rubber band in pixels.
@@ -583,17 +583,33 @@ impl Input {
             // at a body the user can no longer reach, and thrust would keep
             // firing forces at something committed to exploding.
             //
-            // The successor is the next body in the same left-to-right order
-            // the reseed uses, skipping every body that already has a fuse. Not
-            // the token body: that one is frequently still armed, and handing
-            // control back to a lit body would just get undone by the next
-            // frame's handover.
-            let successor = ordered
-                .iter()
-                .filter(|e| e.id != id && !self.is_armed(e.id))
-                .map(|e| e.id)
-                .next();
-            self.controlled = successor;
+            // The successor is an ARBITRARY survivor, drawn at random rather
+            // than taken in reading order. The positional rule it replaced
+            // picked the leftmost body, but `ordered` is re-derived from live
+            // positions every frame, so "leftmost" was whichever body happened
+            // to be furthest left once gravity had had its say — which reads as
+            // erratic rather than as a rule. A draw states the intent plainly:
+            // any one of the bodies that can still take control.
+            //
+            // Both exclusions still apply, and they are the reason this is a
+            // filter rather than a raw shuffle: the armed body is no longer
+            // pickable, and so is any body already lit — handing control back
+            // to a lit body would just get undone by the next frame's
+            // handover. The token body is excluded the same way, by being
+            // frequently still armed.
+            //
+            // The reseed below is deliberately still positional. It runs on
+            // every frame the anchor is stale, where a random draw would make
+            // control flicker between bodies instead of settling on one.
+
+            // Copied into a local first, because the draw takes `&mut self.rng`
+            // and `self.controlled` is written by the assignment. A small list
+            // by handle alone, and the copy keeps the two borrows plainly
+            // disjoint rather than threading them through a temporary.
+            let burning: Vec<EntityId> =
+                self.pending_blasts.iter().map(|b| b.entity).collect();
+            let armed_pred = |e: EntityId| burning.contains(&e);
+            self.controlled = successor(ordered.iter().copied(), id, &armed_pred, &mut self.rng);
 
             self.pending_blasts.push(PendingBlast { entity: id, elapsed: 0.0 });
         }

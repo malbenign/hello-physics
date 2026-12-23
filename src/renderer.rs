@@ -53,7 +53,7 @@ const HELP_LINES: [(&str, &str); 10] = [
     ("CMD + SHIFT + CLICK", "spawn a box"),
     ("CMD + F", "rain random bodies (toggle)"),
     ("SHIFT + CLICK", "despawn the body under the cursor"),
-    ("CMD + T", "detonate the controlled body (repeatable)"),
+    ("CMD + T", "detonate the controlled body, then control a random one"),
     ("CMD + R", "clear the world (asks first)"),
     ("H", "show or hide this help"),
     ("CMD + W", "quit"),

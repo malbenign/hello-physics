@@ -89,7 +89,7 @@ Before committing, run:
 
 ```sh
 cargo build
-cargo test          # 13 tests
+cargo test          # 66 tests
 cargo clippy --all-targets
 ```
 
