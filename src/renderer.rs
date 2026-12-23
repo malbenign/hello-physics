@@ -268,6 +268,12 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         let controlled =
             input.update(cmd_tx, latest.as_ref().map(|s| &s.snap), frame_dt);
 
+        // Freeze the world while a modal overlay is up. AFTER `update`, so
+        // the level reflects the overlays this frame just opened or closed —
+        // and outside it, because `update` returns early while the clear
+        // prompt is up and the transition out of a pause must still run.
+        input.sync_pause(cmd_tx);
+
         clear_background(Color::new(0.1, 0.1, 0.15, 1.0));
 
         if let Some(b) = latest.as_ref() {
@@ -371,9 +377,11 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             break;
         }
 
-        // The help overlay. Drawn over the world like the clear prompt, but
-        // it does NOT suspend input — help is meant to be readable mid-play,
-        // and the world keeps simulating behind it.
+        // The help overlay. Drawn over the world like the clear prompt, and
+        // it now suspends the world too — see `crate::input::wants_pause`.
+        // Opening it mid-play used to let the world run on behind the panel,
+        // so the bodies you were reading about had moved by the time you
+        // closed it.
         if input.help_open() {
             draw_help();
         }

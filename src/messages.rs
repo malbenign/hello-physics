@@ -138,6 +138,26 @@ pub enum Command {
     Clear,
     /// Window size, so the simulation knows its world bounds.
     Viewport { width: f32, height: f32 },
+    /// Freeze or resume the simulation WITHOUT touching its state.
+    ///
+    /// A modal overlay — the clear prompt, the help list — stops the world
+    /// from advancing, and this is how it says so. The engine keeps its
+    /// arena, its handles, and its pacing; it simply stops stepping. Bodies
+    /// are exactly where they were when the overlay opened, so closing it
+    /// resumes the same world rather than a later one.
+    ///
+    /// Two commands rather than one `Paused { on: bool }` because the intent
+    /// is a level, not an edge: several overlays can be reasons to pause at
+    /// once (help over a prompt), and a boolean could not say which one let
+    /// go. The engine latches the flag and ignores repeats, so a sender that
+    /// resends `Pause` every frame is harmless — which is what lets the app
+    /// statelessly assert "paused while any modal is up".
+    ///
+    /// Pausing does not suspend command handling: `Spawn`, `Clear`, and
+    /// `Viewport` still apply, so a command sent during a pause takes effect
+    /// and is visible the moment the world resumes. Only `step` is withheld.
+    Pause,
+    Resume,
     /// Window closing: shut the physics thread down.
     Quit,
 }

@@ -474,6 +474,10 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
         let mut bounds: Option<(f32, f32)> = None; // until the renderer reports
 
         let mut next = Instant::now();
+        // Set by a modal overlay on the app side; the world holds still while
+        // it is true. Local to the loop rather than on `World`, because it is
+        // not simulation state — nothing about the bodies depends on it.
+        let mut paused = false;
         loop {
             // 1. Drain commands from the renderer (no blocking — try_recv)
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -530,12 +534,29 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                         world.clear();
                     }
                     Command::Viewport { width, height } => bounds = Some((width, height)),
+                    // Modal overlays freeze the world. Latched, not toggled, so
+                    // a sender that re-asserts the same state every frame is a
+                    // no-op and cannot accidentally flip it back.
+                    Command::Pause => paused = true,
+                    Command::Resume => paused = false,
                     Command::Quit => return,
                 }
             }
 
-            // 2. One fixed step for every live body
-            world.step(dt, gravity, bounds);
+            // 2. One fixed step for every live body — unless a modal overlay
+            // has the world frozen. Pausing withholds the STEP and nothing
+            // else: bodies hold exactly where they stood, and the snapshot
+            // below still publishes, so the frozen picture stays on screen
+            // rather than going stale or blank.
+            //
+            // The clock is re-anchored on the way out, which is the part that
+            // is easy to get wrong. A paused loop still wakes at 60 Hz, so
+            // `next` keeps tracking wall-clock; had it been allowed to fall
+            // behind, resuming would replay every skipped tick in a burst and
+            // the world would lurch forward by the length of the overlay.
+            if !paused {
+                world.step(dt, gravity, bounds);
+            }
 
             // 3. Publish snapshot. try_send on a capacity-1 channel is
             //    "latest wins": if the renderer hasn't consumed the last

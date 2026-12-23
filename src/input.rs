@@ -28,6 +28,10 @@
 //! asks Y/N before clearing the world, since the prompt is renderer-side
 //! confirmation and no `Clear` command is sent until the user says so. `h`
 //! toggles the help overlay.
+//!
+//! Both overlays FREEZE the world: while one is up the engine stops stepping,
+//! so nothing moves behind the panel and nothing is banked to be paid out
+//! when it closes.
 
 use crate::messages::{Command, EntityId, EntitySnapshot, Shape, Snapshot};
 use macroquad::prelude::*;
@@ -295,6 +299,14 @@ pub struct Input {
     /// meaningful while `filling`; carries no state that matters once the
     /// rain stops, so it is reset on toggle rather than drained.
     fill_timer: f32,
+    /// Whether the engine was last told to pause or resume. Held so the
+    /// frame sends a command only when the modal state actually CHANGED,
+    /// rather than re-asserting the same level sixty times a second.
+    ///
+    /// This is the app's copy of the engine's latch, kept only as an
+    /// optimisation: `Command::Pause`/`Resume` are idempotent, so a stale
+    /// value here costs at most one redundant command, never a wrong world.
+    paused: bool,
     /// Source of the fill's randomness, reseeded per process by the
     /// standard library. Held as state rather than rebuilt per drop so the
     /// draws come from one stream instead of one stream per body.
@@ -352,6 +364,7 @@ impl Input {
             help_open: false,
             filling: false,
             fill_timer: 0.0,
+            paused: false,
             rng: Random::new(),
             pending_blasts: Vec::new(),
         }
@@ -369,6 +382,10 @@ impl Input {
     /// is suspended (no spawn, no aim, no thrust) so the click that
     /// dismisses it can't also do something to the world — the renderer
     /// reads this to skip the help overlay and the quit keys.
+    ///
+    /// Suspending INPUT is not the same as freezing the SIMULATION; the
+    /// engine's own tick loop kept running, which is why the prompt used to
+    /// be drawn over a world that kept falling. See [`Input::wants_pause`].
     pub fn confirming(&self) -> bool {
         self.clear_prompt.is_some()
     }
@@ -430,6 +447,44 @@ impl Input {
     /// changes it.
     pub fn help_open(&self) -> bool {
         self.help_open
+    }
+
+    /// Whether ANY modal overlay is up, and so the world should be frozen.
+    ///
+    /// A single LEVEL rather than a per-overlay test, because more than one
+    /// reason to pause can hold at once — help can be open while the clear
+    /// prompt is up — and the world must stay frozen until the LAST of them
+    /// lets go. Deriving it here rather than in the renderer keeps the
+    /// rule in one place: the renderer asks "should this be paused?" and
+    /// never learns which overlays exist.
+    ///
+    /// Help is included deliberately. It used to be a read-only panel that
+    /// left the world simulating behind it, which meant opening it mid-play
+    /// to check a keybinding let the world run on while you read — the
+    /// bodies you were asking about had moved by the time you closed it.
+    pub fn wants_pause(&self) -> bool {
+        self.clear_prompt.is_some() || self.help_open
+    }
+
+    /// Tell the engine to freeze or unfreeze the world to match the current
+    /// modal state. Call once per frame, AFTER the key handling below has
+    /// run, so the level reflects the overlays as they now stand.
+    ///
+    /// Only sends on a CHANGE. The engine's latch makes a repeat harmless,
+    /// but a channel is not free and sixty identical commands a second would
+    /// be noise; the `paused` field is the app's copy of that latch.
+    ///
+    /// Kept out of [`Input::update`] on purpose: that method RETURNS EARLY
+    /// while the clear prompt is up, so anything needing to run on every
+    /// frame — including the transition OUT of a pause — would be skipped
+    /// exactly when it matters. Making the caller own the call makes the
+    /// ordering visible instead of implicit.
+    pub fn sync_pause(&mut self, cmd_tx: &Sender<Command>) {
+        let want = self.wants_pause();
+        if want != self.paused {
+            self.paused = want;
+            let _ = cmd_tx.send(if want { Command::Pause } else { Command::Resume });
+        }
     }
 
     /// The body under a point, or `None`. "Under" means inside the shape's
@@ -551,9 +606,14 @@ impl Input {
         // backs out; anything else is ignored.
         //
         // This runs BEFORE the rest of input and the rest RETURNS while
-        // the prompt is up, so the world is frozen mid-question: no spawn,
-        // no aim, no thrust — the click that answers must not also do
+        // the prompt is up, so no gesture reaches the world mid-question: no
+        // spawn, no aim, no thrust — the click that answers must not also do
         // something to the world.
+        //
+        // The WORLD is frozen too, and that is a separate mechanism: input
+        // being suspended never stopped the engine's own tick loop, so the
+        // prompt used to be drawn over a world that kept falling. See
+        // `Input::wants_pause` and `Command::Pause`.
         let cmd_held = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
         let left_held = is_mouse_button_down(MouseButton::Left);
         let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
@@ -598,8 +658,12 @@ impl Input {
 
         // --- Help overlay ----------------------------------------------------
         // `h` toggles the list of controls, ESC closes it. Pure UI: no command
-        // is sent, and the world keeps simulating while it is open, so help
-        // is something you can consult mid-play rather than a pause menu.
+        // describes the overlay itself, so the engine only ever hears the
+        // Pause/Resume that following it implies.
+        //
+        // The world is FROZEN while it is open, like the clear prompt: reading
+        // a keybinding mid-play used to let the bodies you were asking about
+        // fall away behind the panel.
         //
         // Ignored while the clear prompt is up: two modal things at once would
         // make "what does a key do right now?" ambiguous, and ESC already
@@ -633,7 +697,13 @@ impl Input {
         // frame counter would rain twice as fast on a 120 Hz display. The
         // timer only advances while filling, so a paused rain keeps no debt
         // it would then pay out in a burst when it resumes.
-        if self.filling {
+        //
+        // Held while the world is frozen. The engine still accepts `Spawn`
+        // during a pause — commands are not suspended — so a rain that kept
+        // firing would pile bodies up at the ceiling and dump them all at
+        // once the moment the overlay closed. Holding the timer means the
+        // rain resumes where it left off, with nothing banked.
+        if self.filling && !self.wants_pause() {
             self.fill_timer += frame_dt;
             let interval = 1.0 / FILL_RATE;
             while self.fill_timer >= interval {
@@ -1486,5 +1556,137 @@ mod tests {
         assert!(input.is_armed(A));
         assert!(input.is_armed(C));
         assert!(!input.is_armed(B), "B was never lit");
+    }
+
+    // --- Modal freeze -----------------------------------------------------
+    //
+    // The clear prompt and the help overlay both freeze the world, and the
+    // level that expresses it is derived here rather than in the renderer.
+    // These need no window: the level is pure state, and `sync_pause`'s only
+    // side effect is a command on a channel a test owns.
+
+    /// Classify a received command as `"pause"`, `"resume"`, or anything
+    /// else, so a test can assert on the sequence without `Command` having
+    /// to implement `PartialEq` — deriving that would drag `Debug` onto the
+    /// whole enum and, through it, onto `Shape` and `Vec2`, purely to satisfy
+    /// an assertion.
+    fn classify(c: &Command) -> &'static str {
+        match c {
+            Command::Pause => "pause",
+            Command::Resume => "resume",
+            _ => "other",
+        }
+    }
+
+    /// Drain a receiver into a Vec of labels.
+    fn drain(rx: &std::sync::mpsc::Receiver<Command>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            out.push(classify(&c));
+        }
+        out
+    }
+
+    #[test]
+    fn a_plain_world_is_not_paused() {
+        // No overlay up: the world runs. Everything else in the suite depends
+        // on this, since a stray pause would freeze the simulation under test.
+        let input = Input::new();
+        assert!(!input.wants_pause());
+        assert!(!input.confirming());
+        assert!(!input.help_open());
+    }
+
+    #[test]
+    fn the_clear_prompt_freezes_the_world() {
+        // This is the bug: the prompt was drawn over a world that kept
+        // falling, because suspending INPUT is not the same as suspending
+        // the engine's own tick loop.
+        let mut input = Input::new();
+        input.clear_prompt = Some(3);
+        assert!(input.wants_pause(), "the prompt must hold the world still");
+        assert!(input.confirming());
+    }
+
+    #[test]
+    fn the_help_overlay_freezes_the_world() {
+        // The new requirement, and the same reasoning: reading a keybinding
+        // mid-play used to let the bodies you asked about fall away behind
+        // the panel.
+        let mut input = Input::new();
+        input.help_open = true;
+        assert!(input.wants_pause(), "help must hold the world still");
+    }
+
+    #[test]
+    fn closing_both_overlays_releases_the_freeze() {
+        // The world must come back, or the app is bricked behind a modal.
+        let mut input = Input::new();
+        input.help_open = true;
+        assert!(input.wants_pause());
+        input.help_open = false;
+        assert!(!input.wants_pause(), "closing help must resume the world");
+    }
+
+    #[test]
+    fn help_over_a_prompt_keeps_the_world_frozen_until_both_close() {
+        // Two reasons to pause at once. A per-overlay test would resume the
+        // world when the FIRST one closed; the level must outlive both.
+        let mut input = Input::new();
+        input.help_open = true;
+        input.clear_prompt = Some(2);
+        assert!(input.wants_pause());
+
+        input.help_open = false;
+        assert!(input.wants_pause(), "the prompt is still up");
+
+        input.clear_prompt = None;
+        assert!(!input.wants_pause(), "both are gone, so the world may run");
+    }
+
+    #[test]
+    fn sync_pause_sends_once_on_change_and_is_silent_otherwise() {
+        // The engine latches, so a repeat is harmless — but sixty identical
+        // commands a second would be noise, and the transition is what the
+        // engine actually needs to hear about.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut input = Input::new();
+
+        // Steady state: nothing to say, sixty frames running.
+        for _ in 0..60 {
+            input.sync_pause(&tx);
+        }
+        assert!(drain(&rx).is_empty(), "an unchanged level must not be re-sent");
+
+        // Opening an overlay announces itself once.
+        input.help_open = true;
+        input.sync_pause(&tx);
+        assert_eq!(drain(&rx), vec!["pause"]);
+
+        // Re-asserting the same state says nothing.
+        input.sync_pause(&tx);
+        assert!(drain(&rx).is_empty(), "the same level must not be re-sent");
+
+        // Closing it announces the release, once.
+        input.help_open = false;
+        input.sync_pause(&tx);
+        assert_eq!(drain(&rx), vec!["resume"]);
+
+        // And it stays quiet again.
+        input.sync_pause(&tx);
+        assert!(drain(&rx).is_empty());
+    }
+
+    #[test]
+    fn the_first_sync_of_a_frozen_world_still_announces_it() {
+        // `paused` starts false and no overlay is up, so the opening frame is
+        // silent. If an overlay were ALREADY up on that first call — a prompt
+        // answered before the first sync — the level must still go out, or
+        // the engine would run while the app draws a modal.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut input = Input::new();
+        input.help_open = true;
+        input.sync_pause(&tx);
+        assert_eq!(drain(&rx), vec!["pause"]);
     }
 }
