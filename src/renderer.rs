@@ -350,11 +350,9 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
                 }
             }
 
-            // The world starts empty (no founding body): say so, and point
-            // at the help rather than spelling out every gesture here.
-            if b.snap.entities.is_empty() {
-                draw_text("the world is empty — press 'h' for help", 10.0, 20.0, 20.0, WHITE);
-            }
+            // NOTE: the "the world is empty" notice used to live here, sharing
+            // this slot with the help hint below. It is gone: the hint says
+            // what to do, and an empty world needs no further explanation.
         } else {
             draw_text("waiting for first snapshot...", 10.0, 20.0, 20.0, WHITE);
         }
@@ -362,7 +360,9 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         // One short line, always: the full list lives behind 'h'. A hint bar
         // long enough to be complete ran off the edge of the default window,
         // and a controls list nobody can read is worse than none.
-        draw_text("press 'h' for help", 10.0, 45.0, 20.0, GRAY);
+        //
+        // At y=20, the top-left slot the empty-world notice used to hold.
+        draw_text("press 'h' for help", 10.0, 20.0, 20.0, GRAY);
 
         // Quit: the window-close button / Cmd+Q (macroquad's own
         // detection), plus Cmd+W — the macOS "close window" convention,
