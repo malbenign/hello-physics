@@ -3,7 +3,7 @@
 use crate::messages::{EntityId, EntitySnapshot, Snapshot};
 use macroquad::math::Vec2;
 
-use super::body::{Body, TimedForce};
+use super::body::{half_extents, Body, TimedForce};
 use super::collision::collide_pair;
 use super::{CORRECTION_PERCENT, PENETRATION_SLOP, RADIAL_MIN_DISTANCE, RESTITUTION};
 
@@ -72,13 +72,65 @@ impl World {
             .filter(|s| s.alive && s.generation == id.generation)
     }
 
-    /// One fixed step for every live body.
+    /// One fixed step for every live body, subdivided to prevent tunneling.
+    ///
+    /// Fast bodies can travel further than a smaller body's size in a single
+    /// tick, causing them to pass through without any overlap being detected
+    /// (the "tunneling" problem). To prevent this, we compute the maximum
+    /// per-body displacement and subdivide the tick so that no body moves
+    /// more than the smallest body's half-extent per substep. Slow bodies
+    /// are unaffected: when no body is fast, `substeps` is 1 and the step is
+    /// identical to a single-pass integration.
     pub fn step(&mut self, dt: f32, gravity: Vec2, bounds: Option<(f32, f32)>) {
-        for slot in self.slots.iter_mut() {
-            if !slot.alive {
+        let substeps = self.desired_substeps(dt);
+        let sub_dt = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.integrate(gravity, sub_dt);
+            self.collide();
+            self.bounce_all(bounds);
+        }
+    }
+
+    /// How many substeps to use for a tick of duration `dt`.
+    ///
+    /// A body at velocity *v* moves *v \* dt* pixels per tick. Tunneling
+    /// happens when that displacement exceeds the target body's size. We
+    /// bound the per-substep displacement to the smallest half-extent among
+    /// all live bodies, so no body can skip over another.
+    fn desired_substeps(&self, dt: f32) -> u32 {
+        let mut max_displacement: f32 = 0.0;
+        let mut min_half_extent: f32 = f32::MAX;
+
+        for slot in self.slots.iter() {
+            if !slot.alive || slot.body.immovable {
                 continue;
             }
-            if slot.body.immovable {
+            let disp = slot.body.velocity.length() * dt;
+            if disp > max_displacement {
+                max_displacement = disp;
+            }
+            let half = half_extents(slot.body.shape);
+            let smallest_axis = half.x.min(half.y);
+            if smallest_axis < min_half_extent {
+                min_half_extent = smallest_axis;
+            }
+        }
+
+        // No movable bodies or no bodies at all: single step.
+        if min_half_extent == f32::MAX || max_displacement <= min_half_extent {
+            return 1;
+        }
+
+        // Cap at a reasonable ceiling so an absurdly fast body doesn't
+        // explode the loop. 8 substeps at 60 Hz is already very fine-grained.
+        let needed = (max_displacement / min_half_extent).ceil() as u32;
+        needed.min(8)
+    }
+
+    /// Integrate all bodies by `dt`: gravity, forces, damping, position.
+    fn integrate(&mut self, gravity: Vec2, dt: f32) {
+        for slot in self.slots.iter_mut() {
+            if !slot.alive || slot.body.immovable {
                 continue;
             }
             let mut accel = gravity;
@@ -88,7 +140,10 @@ impl World {
             }
             slot.body.step(accel, dt);
         }
-        self.collide();
+    }
+
+    /// Bounce all bodies off the world bounds.
+    fn bounce_all(&mut self, bounds: Option<(f32, f32)>) {
         for slot in self.slots.iter_mut() {
             if slot.alive && !slot.body.immovable {
                 slot.body.bounce(bounds);
@@ -364,5 +419,85 @@ mod tests {
         world.step(1.0 / 60.0, Vec2::ZERO, None);
         let moved = world.resolve(above).unwrap().body.position;
         assert!(moved.y < -100.0);
+    }
+
+    // --- Tunneling prevention tests ---
+
+    #[test]
+    fn a_fast_body_does_not_tunnel_through_a_close_one() {
+        // A small fast body (r=2, v=600) heading for a close target (r=2,
+        // at x=6). Combined radii = 4. Per-tick displacement ≈ 10 px, so
+        // after one tick the bullet is at x≈10, distance to target = 4.
+        // collide_pair uses `d2 >= radii*radii`, so at exactly the sum of
+        // radii there is NO collision — the bullet tunnels past.
+        //
+        // With substeps: disp=10, min_half=2, needed=ceil(10/2)=5 substeps.
+        // Per-substep disp = 600/300 = 2 px. After substep 2 the bullet
+        // is at x=4, distance=2 < 4 — collision caught!
+        let mut world = World::new();
+        let bullet = Body::new(
+            Shape::Circle { radius: 2.0 },
+            Vec2::ZERO,
+            Vec2::new(600.0, 0.0),
+        );
+        let target = Body::new(
+            Shape::Circle { radius: 2.0 },
+            Vec2::new(6.0, 0.0),
+            Vec2::ZERO,
+        );
+        let bullet_id = world.spawn(bullet, 1);
+        let target_id = world.spawn(target, 2);
+
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+
+        let bullet_vel = world.resolve(bullet_id).unwrap().body.velocity;
+        let target_pos = world.resolve(target_id).unwrap().body.position;
+
+        // The bullet should have collided: it loses speed or the target
+        // is pushed. Without substeps the bullet would fly past at full
+        // speed with no interaction.
+        let target_moved = target_pos.x > 6.5;
+        let bullet_slowed = bullet_vel.x < 500.0;
+        assert!(
+            target_moved || bullet_slowed,
+            "bullet tunneled: vel={:?}, target x={:.1}",
+            bullet_vel, target_pos.x
+        );
+    }
+
+    #[test]
+    fn slow_bodies_use_a_single_step() {
+        // Verify that normal-speed bodies are unaffected — they get
+        // exactly 1 substep, so positions are unchanged.
+        let mut world = World::new();
+        let body = Body::new(
+            Shape::Circle { radius: 5.0 },
+            Vec2::ZERO,
+            Vec2::new(10.0, 0.0), // gentle speed
+        );
+        let id = world.spawn(body, 1);
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        // Displacement = 10 * (1/60) ≈ 0.167 px. Way less than the
+        // smallest half-extent (5), so substeps = 1.
+        let pos = world.resolve(id).unwrap().body.position;
+        let expected_x = 10.0 / 60.0; // ≈ 0.167
+        assert!((pos.x - expected_x).abs() < 0.01);
+    }
+
+    #[test]
+    fn desired_substeps_scales_with_speed() {
+        let mut world = World::new();
+        let body = Body::new(
+            Shape::Circle { radius: 5.0 },
+            Vec2::ZERO,
+            Vec2::new(2000.0, 0.0),
+        );
+        world.spawn(body, 1);
+        let dt = 1.0 / 60.0;
+        let substeps = world.desired_substeps(dt);
+        // Displacement = 2000 * (1/60) ≈ 33.3 px. Half-extent = 5.
+        // 33.3 / 5 ≈ 6.67, ceil = 7. Substeps should be 7.
+        assert!(substeps >= 5, "expected substeps >= 5, got {}", substeps);
+        assert!(substeps <= 8, "expected substeps <= 8, got {}", substeps);
     }
 }
