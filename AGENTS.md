@@ -11,17 +11,19 @@ in `src/messages.rs` (commands in, snapshots out).
 
 ## Layout
 
-| File          | Layer    | Owns                                              |
-| ------------- | -------- | ------------------------------------------------- |
-| `engine.rs`   | engine   | Arena, bodies, integration, contacts, walls       |
-| `messages.rs` | contract | `Command`, `Snapshot`, `EntityId`, `Body` shapes  |
-| `input.rs`    | app      | Input state machine; turns gestures into commands |
-| `renderer.rs` | app      | Frame loop, drawing, overlays                     |
-| `main.rs`     | wiring   | Channels, thread spawn, clean shutdown            |
+| Path                      | Layer    | Owns                                              |
+| ------------------------- | -------- | ------------------------------------------------- |
+| `src/engine/`             | engine   | All physics state; runs on its own thread at 60 Hz |
+| `src/engine/world.rs`     | engine   | The arena, the step, contacts, and bounds          |
+| `src/messages.rs`         | contract | `Command`, `Snapshot`, `EntityId`, `Shape`          |
+| `src/controller/`         | app      | Input state machine; gesture semantics             |
+| `src/controller/mod.rs`   | app      | Gesture routing; turns input into commands         |
+| `src/renderer.rs`         | app      | Frame loop, interpolation, modal overlays          |
+| `src/main.rs`             | wiring   | Channels, thread spawn, clean shutdown             |
 
-`engine.rs` must not depend on `input.rs` or `renderer.rs`. The engine does not
-know what a mouse is. Selection, aiming, and all gesture semantics are app-side
-knowledge; the engine publishes state and resolves handles.
+The `engine` module must not depend on `controller` or `renderer`. The engine
+does not know what a mouse is. Selection, aiming, and all gesture semantics
+are app-side knowledge; the engine publishes state and resolves handles.
 
 ## Commit conventions
 
@@ -71,8 +73,8 @@ them together hides which half of the system actually changed.
 Suggested order, engine first, so the app commit can rely on the contract
 already existing:
 
-1. `engine.rs` changes, plus any `messages.rs` changes they require.
-2. `input.rs` / `renderer.rs` / `main.rs` changes.
+1. `src/engine/` changes, plus any `messages.rs` changes they require.
+2. `src/controller/` / `renderer.rs` / `main.rs` changes.
 
 A contract-only change that both sides need lands on its own, or with the
 engine commit — never split across both.
@@ -89,7 +91,7 @@ Before committing, run:
 
 ```sh
 cargo build
-cargo test          # 66 tests
+cargo test          # 69 tests
 cargo clippy --all-targets
 ```
 
@@ -100,14 +102,14 @@ because neither is observable without a window.
 ## Things that are easy to get wrong
 
 - **Generations.** A body's slot is recycled but its generation is only bumped
-  when `spawn` reuses it. A stale `EntityId` must fail to resolve rather than
+  when `spawn` reuses it (see `World::spawn` in `engine/world.rs`). A stale `EntityId` must fail to resolve rather than
   address the slot's new occupant. Despawn and Clear leave generations alone on
   purpose; do not "fix" this by bumping them.
 - **The renderer draws one tick behind** the engine and interpolates. Anything
   read straight off the latest snapshot will stutter.
-- **Modal state lives in `input.rs`/`renderer.rs`, not the engine.** The clear
+- **Modal state lives on the app side, not the engine.** The clear
   confirmation and the help overlay are app-side; the engine sees at most one
-  command. Keep it that way.
+  command (`Pause`/`Resume`). Keep it that way.
 - **Measure before laying out.** Overlays compute their box from
   `measure_text` and clamp into the window; hardcoded sizes assume a window
   size and silently clip. The hint bar that this repo replaced was ~1610px wide
