@@ -9,10 +9,12 @@
 //! window, so there is no input to read on any other thread. Input is
 //! SAMPLED once per frame, at the same instant as everything else.
 
+mod band;
 pub(crate) mod fill;
 mod fuse;
 mod pick;
 
+use band::{resolve_doomed, start, BandHold};
 use fill::{
     Random, SPAWN_HALF, SPAWN_RADIUS, MAX_RADIUS, GROWTH_RATE,
     FILL_RATE,
@@ -30,8 +32,6 @@ use fill::{fill_extent, fill_spawn_point};
 use fuse::{is_armed, reap_fuses, successor};
 use pick::pick;
 
-/// Natural length of the rubber band in pixels.
-const REST_LENGTH: f32 = 20.0;
 /// The frame's input state machine.
 ///
 /// Control is a SELECTION the user animates, so three pieces of state come
@@ -117,6 +117,19 @@ pub struct Input {
     /// exactly two commands per fuse when the timer expires, `Radial` and
     /// `Despawn`.
     pending_blasts: Vec<PendingBlast>,
+    /// A thrust hold in progress: the anchor spawn we sent, the body the
+    /// band pulls, and the anchor's handle once the engine has minted it.
+    /// `None` when the left button is not held. The engine never learns
+    /// the gesture exists — it sees a tiny immovable body, an `Update` per
+    /// held frame, and one `AttachBand`.
+    band_hold: Option<BandHold>,
+    /// A thrust anchor released before the engine minted it: its `Spawn`
+    /// is still in flight and nobody knows the handle to retire, so the
+    /// token is parked here and the anchor is despawned the frame the
+    /// engine publishes it. Drained on sight at the top of every frame,
+    /// so it never outlives the engine's publish latency — which is also
+    /// why a hold and a doomed token are never pending at once.
+    doomed_anchor: Option<u32>,
 }
 /// A spawn request that is still being held — the body exists (the engine
 /// minted it from our `Spawn`), and we keep resizing it until release.
@@ -144,6 +157,8 @@ impl Input {
             paused: false,
             rng: Random::new(),
             pending_blasts: Vec::new(),
+            band_hold: None,
+            doomed_anchor: None,
         }
     }
 
@@ -315,6 +330,19 @@ impl Input {
             None => Vec::new(),
         };
 
+        // --- Doomed anchor --------------------------------------------------
+        // A thrust released before the engine minted its anchor left a
+        // `Spawn` in flight with no handle to retire it: the token waits
+        // here, and the frame the engine publishes the anchor it is
+        // despawned on sight rather than attached. This runs BEFORE the
+        // clear-prompt return, so the world never carries a doomed
+        // anchor — not even while a question is up.
+        if let Some(token) = self.doomed_anchor
+            && resolve_doomed(cmd_tx, token, &ordered)
+        {
+            self.doomed_anchor = None;
+        }
+
         // --- Clear confirmation ---------------------------------------------
         // Cmd+R ASKS before it clears: it is destructive, and one
         // mis-keystroke should not empty the world. Y clears, N or Escape
@@ -349,6 +377,15 @@ impl Input {
                     immovable: Some(false),
                     position: None,
                 });
+            }
+            // The band hold settles too: the mouse may still be down when
+            // Cmd+R lands, and while the prompt is up input returns early,
+            // so the release that would settle the hold may never come.
+            // Settle it here or the band stays attached forever.
+            if let Some(hold) = self.band_hold.take()
+                && let Some(token) = hold.settle(cmd_tx)
+            {
+                self.doomed_anchor = Some(token);
             }
             // Count from the CURRENT observation, not a live tally: the
             // prompt reports what it is about to destroy, and the answer
@@ -531,7 +568,12 @@ impl Input {
             // committed, and clicking it again should not pull it back into
             // control. The pick falls through to whatever is behind it, or to
             // nothing if the armed body was the only one there.
-            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id));
+            //
+            // The dragged anchor is off the menu too: it rides under the
+            // cursor, and without the exclusion a click near it would
+            // control the dot instead of the body under it.
+            let anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
+            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id) || Some(id) == anchor);
 
             if shift_held {
                 if let Some(id) = picked {
@@ -687,8 +729,18 @@ impl Input {
         };
         if stale {
             let want_token = self.controlled_token;
-            let alive =
-                || ordered.iter().filter(|e| !retiring.contains(&e.id) && !self.is_armed(e.id));
+            // The dragged anchor is never a control anchor, stale or not:
+            // it is the cursor's stand-in, not a body to fly.
+            let anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
+            let alive = || {
+                ordered
+                    .iter()
+                    .filter(|e| {
+                        !retiring.contains(&e.id)
+                            && !self.is_armed(e.id)
+                            && Some(e.id) != anchor
+                    })
+            };
             self.controlled = alive()
                 .find(|e| Some(e.token) == want_token)
                 .or_else(|| alive().next())
@@ -696,48 +748,45 @@ impl Input {
         }
 
         // --- Thrust ---------------------------------------------------------
-        // Hold left click with no modifier, toward the cursor.
-        // Fire-and-forget: if the handle went stale, the engine drops it.
+        // Hold left click with no modifier: the engine strings a rubber
+        // band between the controlled body and a tiny immovable anchor
+        // dragged to the cursor, and the band's tension does the pulling.
+        // The app computes NO force at all — it spawns the anchor, drags
+        // it once per held frame, and lets the engine's band law do the
+        // work. That is the whole point of the band.
         //
-        // The frame a click LANDS is spent aiming or despawning, so thrust
-        // waits until the button has been held past that frame: pressing
-        // on a body selects it and starts pulling it toward the cursor in
-        // the same instant, which would make selecting and thrusting the
-        // same gesture. `is_mouse_button_pressed` is true only on the press
-        // frame, so holding still thrusts from the next frame on.
+        // The frame a click LANDS is spent aiming or despawning, so the
+        // hold waits until the button has been held past that frame:
+        // pressing on a body selects it and starts pulling it toward the
+        // cursor in the same instant, which would make selecting and
+        // thrusting the same gesture. `is_mouse_button_pressed` is true
+        // only on the press frame, so holding still thrusts from the next
+        // frame on.
         if left_held && !cmd_held && !is_mouse_button_pressed(MouseButton::Left) {
-            let Some(id) = self.controlled else {
-                return self.controlled;
-            };
-            if let Some(e) = ordered.iter().find(|e| e.id == id) {
+            if self.band_hold.is_none() {
+                let Some(id) = self.controlled else {
+                    return self.controlled;
+                };
                 let (mx, my) = mouse_position();
-                let dir = Vec2::new(mx, my) - e.position;
-                let distance = dir.length();
-                if distance > REST_LENGTH {
-                    // Rubber band: tension is zero until the band is
-                    // stretched past its rest length, then grows with
-                    // the stretch — a Hooke's-law linear term plus a
-                    // cubic term that stiffens as the band stretches far.
-                    //
-                    // Tuned so the band can lift the heaviest body
-                    // (a ~57px box, mass ~128) from closer range: that
-                    // needs a force of mass x gravity = ~51,200, and these
-                    // constants give ~25,800 at 300px. The band reaches
-                    // that force at ~430px, so very heavy bodies need a
-                    // tighter pull — a deliberate trade for letting light
-                    // bodies respond snappily.
-                    let stretch = distance - REST_LENGTH;
-                    let linear_component = stretch * 5.0;
-                    let cubic_component = stretch.powi(3) * 0.0009;
-                    let magnitude = linear_component + cubic_component;
-
-                    let _ = cmd_tx.send(Command::ApplyForce {
-                        entity: id,
-                        direction: dir,
-                        magnitude,
-                        duration: 0.1,
-                    });
-                }
+                self.band_hold = Some(start(cmd_tx, Vec2::new(mx, my), id, self.next_token));
+                self.next_token += 1;
+            }
+            // Drag the anchor to the cursor. On the hold's first frame the
+            // anchor is not in the snapshot yet (one tick of latency):
+            // `advance` skips until the engine has minted it, and the
+            // `Spawn` already sent means nothing is lost.
+            if let Some(hold) = self.band_hold.as_mut() {
+                let (mx, my) = mouse_position();
+                hold.advance(cmd_tx, Vec2::new(mx, my), &ordered);
+            }
+        } else if let Some(hold) = self.band_hold.take() {
+            // Released (or Cmd came down): detach the band and retire the
+            // anchor — or, if the engine never minted it, doom the token
+            // so the frame the anchor appears it is despawned instead of
+            // used. Without that, a fast click could orphan an immovable
+            // dot: the spawn is in flight, and nobody knows the handle.
+            if let Some(token) = hold.settle(cmd_tx) {
+                self.doomed_anchor = Some(token);
             }
         }
 

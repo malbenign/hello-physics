@@ -318,7 +318,7 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
         }
 
         // Sample input for this frame: it BORROWS the latest observation,
-        // sends whatever Spawn/Update/ApplyForce commands the clicks and
+        // sends whatever Spawn/Update/AttachBand commands the clicks and
         // holds produced, and hands back the controlled handle — the same
         // handle the draw loop colors by below. `frame_dt` advances the
         // hold-to-grow timer.
@@ -343,41 +343,70 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             let render_at = Instant::now() - TICK;
             let stalled = render_at > b.at;
 
-            for e in &b.snap.entities {
-                // This entity's position: interpolate against the SAME
-                // handle in the older snapshot — matched by id, never by
-                // list position, because the engine may recycle slots.
-                let pos = if stalled {
-                    // Snapshot stalled (dropped/late): extrapolate with velocity
-                    e.position + e.velocity * (render_at - b.at).as_secs_f32()
-                } else if let Some(a) = &older {
-                    match a.snap.entities.iter().find(|o| o.id == e.id) {
-                        Some(o) => {
-                            let span = (b.at - a.at).as_secs_f32().max(1e-6);
-                            let alpha = ((render_at - a.at).as_secs_f32() / span).clamp(0.0, 1.0);
-                            o.position.lerp(e.position, alpha)
+            // Where each entity will be DRAWN, hoisted out of the draw
+            // loop so the bands below can resolve their endpoints through
+            // the SAME interpolation — a band drawn from raw snapshot
+            // positions would sit a tick behind the bodies it connects.
+            // Interpolate against the SAME handle in the older snapshot,
+            // matched by id, never by list position, because the engine
+            // may recycle slots. The lists are short, so the lookups stay
+            // linear like everything else here.
+            let drawn: Vec<(EntityId, Vec2)> = b
+                .snap
+                .entities
+                .iter()
+                .map(|e| {
+                    let pos = if stalled {
+                        // Snapshot stalled (dropped/late): extrapolate with velocity
+                        e.position + e.velocity * (render_at - b.at).as_secs_f32()
+                    } else if let Some(a) = &older {
+                        match a.snap.entities.iter().find(|o| o.id == e.id) {
+                            Some(o) => {
+                                let span = (b.at - a.at).as_secs_f32().max(1e-6);
+                                let alpha = ((render_at - a.at).as_secs_f32() / span).clamp(0.0, 1.0);
+                                o.position.lerp(e.position, alpha)
+                            }
+                            None => e.position, // appeared since the older snapshot
                         }
-                        None => e.position, // appeared since the older snapshot
-                    }
-                } else {
-                    e.position
-                };
+                    } else {
+                        e.position
+                    };
+                    (e.id, pos)
+                })
+                .collect();
 
-                // Force band while it's active — drawn from the body to the
-                // cursor so the line reads as the band being stretched.
-                if e.force_active {
-                    let (mx, my) = mouse_position();
-                    let target = Vec2::new(mx, my);
-                    let distance = (target - pos).length();
+            // Bands, drawn from the snapshot's OWN band list: the line ends
+            // where the engine says the band is attached — at the dragged
+            // anchor, never at the live cursor. The anchor needs no special
+            // drawing; it is a tiny body like any other, and the line ends
+            // at it. A band whose endpoint is missing from the map is
+            // skipped — a transient race only, since the engine retires a
+            // band when an endpoint dies.
+            for band in &b.snap.bands {
+                let pa = drawn
+                    .iter()
+                    .find(|(id, _)| *id == band.a.entity)
+                    .map(|(_, pos)| *pos + band.a.offset);
+                let pb = drawn
+                    .iter()
+                    .find(|(id, _)| *id == band.b.entity)
+                    .map(|(_, pos)| *pos + band.b.offset);
+                if let (Some(pa), Some(pb)) = (pa, pb) {
+                    let distance = (pb - pa).length();
 
                     // Thin sharply as it stretches: 5.0 at rest down to 0.8 by
-                    // 500px. The spread is deliberately wide and concentrated in
-                    // the range the cursor actually travels, so the slack-vs-taut
-                    // difference is obvious at a glance rather than a subtle drift.
+                    // 500px, measured between the band's own endpoints. The
+                    // spread is deliberately wide and concentrated in the range
+                    // the cursor actually travels, so the slack-vs-taut
+                    // difference is obvious at a glance rather than a subtle
+                    // drift.
                     let thickness = (5.0 - 4.2 * (distance / 500.0)).clamp(0.8, 5.0);
 
-                    draw_line(pos.x, pos.y, target.x, target.y, thickness, RED);
+                    draw_line(pa.x, pa.y, pb.x, pb.y, thickness, RED);
                 }
+            }
+
+            for (e, &(_, pos)) in b.snap.entities.iter().zip(&drawn) {
                 // The controlled body stands out; the rest recede into a spread
                 // of greys, each body keeping its own shade for as long as it
                 // lives. Control is renderer-side knowledge derived in

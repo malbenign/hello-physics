@@ -42,9 +42,11 @@ pub struct EntitySnapshot {
     pub shape: Shape,
     pub position: Vec2,
     pub velocity: Vec2,
-    /// Whether a timed force is currently acting on this body. The
-    /// renderer draws the band toward the cursor itself, so it needs only
-    /// this flag, not the force's direction or magnitude.
+    /// Whether a timed force is currently acting on this body. The old
+    /// cursor-drawn force band needed only this flag, not the force's
+    /// direction or magnitude; bands replaced that draw, so nothing reads
+    /// it until the retirement commit deletes it.
+    #[allow(dead_code)]
     pub force_active: bool,
     /// The client-chosen correlation label of the `Spawn` that created
     /// this entity, echoed back verbatim. The engine copies it, never
@@ -85,7 +87,6 @@ pub struct BandSpec {
 /// cursor — one tick of lag, but honest. Bands die with an endpoint, so
 /// every handle here resolves in the same snapshot's entity list.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // fields are read by the renderer once the gesture hangs on bands
 pub struct BandSnapshot {
     pub a: Endpoint,
     pub b: Endpoint,
@@ -100,7 +101,6 @@ pub struct Snapshot {
     /// Every live band, published with the bodies it connects so the
     /// renderer can draw each line from exactly what the engine
     /// simulated — endpoints included, never the live cursor.
-    #[allow(dead_code)] // read by the renderer once the gesture hangs on bands
     pub bands: Vec<BandSnapshot>,
 }
 
@@ -147,16 +147,19 @@ pub enum Command {
     /// The law is engine-side: the engine evaluates the tension per substep
     /// and splits it by each body's inverse mass, so an immovable endpoint
     /// (the dragged anchor) takes no kick without a special case.
-    #[allow(dead_code)] // constructed by the controller once the gesture hangs on bands
     AttachBand { a: Endpoint, b: Endpoint, spec: BandSpec },
     /// Release the band between two bodies. Bands are identified by their
     /// endpoint pair — offsets are not part of identity — so a detach needs
     /// only the two handles. A pair that is not banded is a no-op.
-    #[allow(dead_code)] // constructed by the controller once the gesture hangs on bands
     DetachBand { a: EntityId, b: EntityId },
     /// Relight the timed force on ONE entity, along `direction` (not
     /// necessarily normalized). An `entity` handle that is stale, dead,
     /// or unknown is silently dropped by the engine.
+    ///
+    /// Constructed by nobody since the gesture moved to bands — the
+    /// retirement commit deletes this variant and the engine's handling
+    /// of it with it.
+    #[allow(dead_code)]
     ApplyForce {
         entity: EntityId,
         direction: Vec2,
