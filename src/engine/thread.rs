@@ -31,7 +31,7 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                     Command::Spawn { position, velocity, shape, token } => {
                         world.spawn(Body::new(shape, position, velocity), token);
                     }
-                    Command::Update { entity, shape, immovable } => {
+                    Command::Update { entity, shape, immovable, position } => {
                         if let Some(slot) = world.resolve(entity) {
                             if let Some(new_shape) = shape {
                                 slot.body.shape = new_shape;
@@ -40,7 +40,16 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                             if let Some(pin) = immovable {
                                 slot.body.immovable = pin;
                             }
+                            if let Some(pos) = position {
+                                slot.body.position = pos;
+                            }
                         }
+                    }
+                    Command::AttachBand { a, b, spec } => {
+                        world.attach(a, b, spec);
+                    }
+                    Command::DetachBand { a, b } => {
+                        world.detach(a, b);
                     }
                     Command::ApplyForce { entity, direction, magnitude, duration } => {
                         if let Some(slot) = world.resolve(entity) {

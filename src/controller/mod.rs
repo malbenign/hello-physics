@@ -347,6 +347,7 @@ impl Input {
                     entity: e.id,
                     shape: None,
                     immovable: Some(false),
+                    position: None,
                 });
             }
             // Count from the CURRENT observation, not a live tally: the
@@ -490,6 +491,7 @@ impl Input {
                         entity: e.id,
                         shape: Some(shape),
                         immovable: Some(true),
+                        position: None,
                     });
                 }
             } else {
@@ -500,6 +502,7 @@ impl Input {
                         entity: e.id,
                         shape: None,
                         immovable: Some(false),
+                        position: None,
                     });
                 }
                 self.pending = None;

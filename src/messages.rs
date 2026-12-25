@@ -53,12 +53,55 @@ pub struct EntitySnapshot {
     pub token: u32,
 }
 
+/// One end of a band: a body, plus where on that body the band attaches.
+/// The world point of an endpoint is the body's `position` plus `offset`.
+/// The offset is zero for the cursor gesture — the band holds the body's
+/// center — and exists so a band can attach off-center without a new
+/// command once bodies can rotate.
+#[derive(Clone, Copy)]
+pub struct Endpoint {
+    pub entity: EntityId,
+    pub offset: Vec2,
+}
+
+/// A band's material: how much slack it has, and how hard it pulls per
+/// pixel of stretch. The engine owns the LAW that reads these numbers
+/// (tension grows past the rest length, linearly plus cubically); the app
+/// owns the NUMBERS, because they are a tuning artifact — trial and error
+/// against the heaviest body — not a physics constant. The app never
+/// computes a mass or a force from them; it only carries them across.
+#[derive(Clone, Copy)]
+pub struct BandSpec {
+    /// Pixels of slack before the band pulls at all.
+    pub rest_length: f32,
+    /// Force per pixel of stretch — the Hooke term.
+    pub k_linear: f32,
+    /// Force per cubed pixel of stretch — the stiffening term.
+    pub k_cubic: f32,
+}
+
+/// A band as observed: its two endpoints. The renderer draws the line
+/// between the endpoints' INTERPOLATED positions, never from the live
+/// cursor — one tick of lag, but honest. Bands die with an endpoint, so
+/// every handle here resolves in the same snapshot's entity list.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // fields are read by the renderer once the gesture hangs on bands
+pub struct BandSnapshot {
+    pub a: Endpoint,
+    pub b: Endpoint,
+}
+
 /// The whole world, published engine -> renderer every tick. Full state,
 /// not deltas: a dropped snapshot loses information but never correctness,
 /// because the next one is complete. (`Clone`, not `Copy` — it owns a Vec.)
 #[derive(Clone)]
 pub struct Snapshot {
     pub entities: Vec<EntitySnapshot>,
+    /// Every live band, published with the bodies it connects so the
+    /// renderer can draw each line from exactly what the engine
+    /// simulated — endpoints included, never the live cursor.
+    #[allow(dead_code)] // read by the renderer once the gesture hangs on bands
+    pub bands: Vec<BandSnapshot>,
 }
 
 /// Commands sent renderer -> engine.
@@ -88,7 +131,29 @@ pub enum Command {
         /// into the simulation. `None` leaves the flag untouched. Used for
         /// hold-to-grow: pinned while held, released on release.
         immovable: Option<bool>,
+        /// New position, applied as-is: the body is MOVED, its velocity is
+        /// untouched. Immovable bodies (the dragged band anchor) are never
+        /// integrated, so this is how the cursor drags them; for a movable
+        /// body it reads as a teleport.
+        position: Option<Vec2>,
     },
+    /// Pull two bodies toward each other once they are further apart than
+    /// the spec's rest length. A band is a RELATION, not a body: it lives
+    /// beside the arena and is identified by its endpoint pair, so there is
+    /// no band handle to mint or address. Attaching an already-banded pair
+    /// replaces its spec (the same retune-channel philosophy as `Update`);
+    /// a stale or unknown endpoint is silently dropped, like every command.
+    ///
+    /// The law is engine-side: the engine evaluates the tension per substep
+    /// and splits it by each body's inverse mass, so an immovable endpoint
+    /// (the dragged anchor) takes no kick without a special case.
+    #[allow(dead_code)] // constructed by the controller once the gesture hangs on bands
+    AttachBand { a: Endpoint, b: Endpoint, spec: BandSpec },
+    /// Release the band between two bodies. Bands are identified by their
+    /// endpoint pair — offsets are not part of identity — so a detach needs
+    /// only the two handles. A pair that is not banded is a no-op.
+    #[allow(dead_code)] // constructed by the controller once the gesture hangs on bands
+    DetachBand { a: EntityId, b: EntityId },
     /// Relight the timed force on ONE entity, along `direction` (not
     /// necessarily normalized). An `entity` handle that is stale, dead,
     /// or unknown is silently dropped by the engine.

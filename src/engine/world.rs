@@ -1,8 +1,9 @@
 //! The generational arena: `Slot`, `World`, and the simulation step.
 
-use crate::messages::{EntityId, EntitySnapshot, Snapshot};
+use crate::messages::{BandSpec, BandSnapshot, Endpoint, EntityId, EntitySnapshot, Snapshot};
 use macroquad::math::Vec2;
 
+use super::band::{tension, Band};
 use super::body::{half_extents, Body, TimedForce};
 use super::collision::collide_pair;
 use super::{CORRECTION_PERCENT, PENETRATION_SLOP, RADIAL_MIN_DISTANCE, RESTITUTION};
@@ -22,13 +23,18 @@ pub struct Slot {
 
 /// The world: an arena of slots, owned exclusively by the physics thread.
 /// Outside observers only ever see `EntityId` names and `Snapshot`s.
+///
+/// Bands live BESIDE the arena, not in it: a band has no position or
+/// velocity of its own, so it is not a body — it is a relation between
+/// two attachment points, identified by its endpoint pair.
 pub struct World {
     pub slots: Vec<Slot>,
+    pub bands: Vec<Band>,
 }
 
 impl World {
     pub fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self { slots: Vec::new(), bands: Vec::new() }
     }
 
     /// Mint a handle: reuse a dead slot (bumping its generation) or
@@ -50,11 +56,16 @@ impl World {
     }
 
     /// Retire one body. The slot goes dead and KEEPS its generation.
+    ///
+    /// Every band touching it dies with it: pulling at a corpse is worse
+    /// than no band, and the app's hold simply finds nothing to drag until
+    /// it settles.
     pub fn despawn(&mut self, entity: EntityId) {
         if let Some(slot) = self.resolve(entity) {
             slot.alive = false;
             slot.force = TimedForce::inert();
         }
+        self.bands.retain(|band| band.a.entity != entity && band.b.entity != entity);
     }
 
     /// Retire every body at once — the world, reset.
@@ -63,6 +74,44 @@ impl World {
             slot.alive = false;
             slot.force = TimedForce::inert();
         }
+        self.bands.clear();
+    }
+
+    /// String a band between two attachment points. Both endpoints must
+    /// resolve; a stale or unknown handle drops the whole request, like
+    /// every other command. Attaching an already-banded pair REPLACES its
+    /// spec — the retune channel — and identity is the entity pair in
+    /// either order, so offsets are not part of it.
+    pub fn attach(&mut self, a: Endpoint, b: Endpoint, spec: BandSpec) {
+        if self.peek(a.entity).is_none() || self.peek(b.entity).is_none() {
+            return;
+        }
+        match self.bands.iter_mut().find(|band| Self::same_pair(band, a.entity, b.entity)) {
+            Some(band) => band.spec = spec,
+            None => self.bands.push(Band { a, b, spec }),
+        }
+    }
+
+    /// Release the band between two entities. A pair that is not banded is
+    /// a no-op, like every other command against a missing target.
+    pub fn detach(&mut self, a: EntityId, b: EntityId) {
+        self.bands.retain(|band| !Self::same_pair(band, a, b));
+    }
+
+    /// Whether a band runs between these two entities, in either order: a
+    /// pair is unordered, so (anchor, body) and (body, anchor) are the
+    /// same band.
+    fn same_pair(band: &Band, x: EntityId, y: EntityId) -> bool {
+        (band.a.entity == x && band.b.entity == y) || (band.a.entity == y && band.b.entity == x)
+    }
+
+    /// Read-only resolve: a band needs positions and inverse masses, not
+    /// mutation, and `resolve` takes `&mut self` because it hands out
+    /// `&mut Slot`.
+    fn peek(&self, id: EntityId) -> Option<&Slot> {
+        self.slots
+            .get(id.index as usize)
+            .filter(|s| s.alive && s.generation == id.generation)
     }
 
     /// Resolve a handle against authoritative state.
@@ -127,19 +176,56 @@ impl World {
         needed.min(8)
     }
 
-    /// Integrate all bodies by `dt`: gravity, forces, damping, position.
+    /// Integrate all bodies by `dt`: gravity, bands, forces, damping,
+    /// position.
     fn integrate(&mut self, gravity: Vec2, dt: f32) {
-        for slot in self.slots.iter_mut() {
+        // Band tension joins gravity in the acceleration accumulation —
+        // computed per substep, so the pull exists in the simulation
+        // BETWEEN frames instead of lasting only as long as the app keeps
+        // re-sending it.
+        let band_accels = self.band_accelerations();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.alive || slot.body.immovable {
                 continue;
             }
-            let mut accel = gravity;
+            let mut accel = gravity + band_accels[index];
             if slot.force.active() {
                 accel += slot.force.acceleration(slot.body.mass);
                 slot.force.elapsed += dt;
             }
             slot.body.step(accel, dt);
         }
+    }
+
+    /// The acceleration each body gets from every band, indexed by slot.
+    ///
+    /// A band is a force, not an impulse: the tension is turned into
+    /// acceleration by each body's OWN inverse mass, so a light body swings
+    /// and a heavy one crawls — and an immovable endpoint (the dragged
+    /// anchor) takes nothing, with no special case. The two ends are pulled
+    /// equal and opposite along the band's axis; a slack band (or one
+    /// collapsed to zero separation, where there is no direction)
+    /// contributes nothing.
+    fn band_accelerations(&self) -> Vec<Vec2> {
+        let mut accels = vec![Vec2::ZERO; self.slots.len()];
+        for band in &self.bands {
+            let (Some(sa), Some(sb)) = (self.peek(band.a.entity), self.peek(band.b.entity)) else {
+                // An endpoint died between attach and now — lifecycle
+                // should have removed the band already; this is the
+                // defensive skip, not the rule.
+                continue;
+            };
+            let delta = (sb.body.position + band.b.offset) - (sa.body.position + band.a.offset);
+            let dist = delta.length();
+            let force = tension(dist, &band.spec);
+            if dist == 0.0 || force == 0.0 {
+                continue;
+            }
+            let dir = delta / dist;
+            accels[band.a.entity.index as usize] += dir * (force * sa.body.inv_mass());
+            accels[band.b.entity.index as usize] -= dir * (force * sb.body.inv_mass());
+        }
+        accels
     }
 
     /// Bounce all bodies off the world bounds.
@@ -216,6 +302,11 @@ impl World {
                     force_active: s.force.active(),
                     token: s.token,
                 })
+                .collect(),
+            bands: self
+                .bands
+                .iter()
+                .map(|band| BandSnapshot { a: band.a, b: band.b })
                 .collect(),
         }
     }
@@ -499,5 +590,182 @@ mod tests {
         // 33.3 / 5 ≈ 6.67, ceil = 7. Substeps should be 7.
         assert!(substeps >= 5, "expected substeps >= 5, got {}", substeps);
         assert!(substeps <= 8, "expected substeps <= 8, got {}", substeps);
+    }
+
+    // --- Bands ---
+
+    /// The app's tuned band constants — the same numbers the gesture sends.
+    fn band_spec() -> BandSpec {
+        BandSpec { rest_length: 20.0, k_linear: 5.0, k_cubic: 0.0009 }
+    }
+
+    /// An endpoint with no offset: the band holds the body's center.
+    fn endpoint(entity: EntityId) -> Endpoint {
+        Endpoint { entity, offset: Vec2::ZERO }
+    }
+
+    #[test]
+    fn a_band_pulls_two_free_bodies_together() {
+        // No gravity: the band is the only force, and with equal masses
+        // both ends move toward each other by the same amount.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(300.0, 0.0), 5.0, 2);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        let pa = world.resolve(a).unwrap().body.position;
+        let pb = world.resolve(b).unwrap().body.position;
+        assert!(pa.x > 0.0, "the near end must be pulled toward the far one");
+        assert!(pb.x < 300.0, "the far end must be pulled toward the near one");
+        let da = pa.x;
+        let db = 300.0 - pb.x;
+        assert!((da - db).abs() < 0.1, "equal masses must move symmetrically: {da} vs {db}");
+    }
+
+    #[test]
+    fn a_slack_band_never_pushes() {
+        // Two bodies closer than the rest length and NOT touching (sum of
+        // radii 10, separation 15): the band is slack and the collision is
+        // silent, so nothing at all should move.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(15.0, 0.0), 5.0, 2);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        assert_eq!(world.resolve(a).unwrap().body.position, Vec2::ZERO);
+        assert_eq!(world.resolve(b).unwrap().body.position, Vec2::new(15.0, 0.0));
+    }
+
+    #[test]
+    fn an_immovable_anchor_takes_no_kick() {
+        // The anchor is dragged by the app, not pulled by the band: its
+        // inverse mass is zero, so all of the tension lands on the body.
+        let mut world = World::new();
+        let anchor = body_at(&mut world, Vec2::ZERO, 2.0, 1);
+        if let Some(slot) = world.resolve(anchor) {
+            slot.body.immovable = true;
+        }
+        let body = body_at(&mut world, Vec2::new(300.0, 0.0), 5.0, 2);
+        world.attach(endpoint(anchor), endpoint(body), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        assert_eq!(world.resolve(anchor).unwrap().body.position, Vec2::ZERO);
+        assert!(world.resolve(body).unwrap().body.position.x < 300.0);
+    }
+
+    #[test]
+    fn an_offset_moves_the_attachment_point() {
+        // The band holds the anchor's OFFSET point, not its center: an
+        // anchor at (100, 0) with offset (-200, 0) pulls a body at the
+        // origin toward (-100, 0) — away from the anchor's own position.
+        let mut world = World::new();
+        let anchor = body_at(&mut world, Vec2::new(100.0, 0.0), 2.0, 1);
+        if let Some(slot) = world.resolve(anchor) {
+            slot.body.immovable = true;
+        }
+        let body = body_at(&mut world, Vec2::ZERO, 5.0, 2);
+        let anchored = Endpoint { entity: anchor, offset: Vec2::new(-200.0, 0.0) };
+        world.attach(anchored, endpoint(body), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        // Without the offset the body would have been pulled toward
+        // (100, 0) — +x. The offset flips the pull to -x.
+        assert!(world.resolve(body).unwrap().body.position.x < 0.0);
+    }
+
+    #[test]
+    fn a_band_between_two_immovable_bodies_does_nothing() {
+        // Neither end can move, so the tension lands on nobody — and the
+        // guard against zero separation keeps the math finite either way.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        for id in [a, b] {
+            if let Some(slot) = world.resolve(id) {
+                slot.body.immovable = true;
+            }
+        }
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        assert_eq!(world.resolve(a).unwrap().body.position, Vec2::ZERO);
+        assert_eq!(world.resolve(b).unwrap().body.position, Vec2::new(100.0, 0.0));
+    }
+
+    #[test]
+    fn despawning_an_endpoint_retires_its_bands() {
+        // A body can hold more than one band; retiring it retires all of
+        // them, on either end — pulling at a corpse is worse than no band.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        let c = body_at(&mut world, Vec2::new(200.0, 0.0), 5.0, 3);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.attach(endpoint(b), endpoint(c), band_spec());
+        assert_eq!(world.publish().bands.len(), 2);
+        world.despawn(b);
+        assert!(world.publish().bands.is_empty());
+    }
+
+    #[test]
+    fn a_band_survives_a_neighboring_despawn() {
+        // Bands belong to their endpoints only: a stranger going away
+        // leaves them untouched.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        let stranger = body_at(&mut world, Vec2::new(500.0, 0.0), 5.0, 3);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.despawn(stranger);
+        assert_eq!(world.publish().bands.len(), 1);
+    }
+
+    #[test]
+    fn clear_retires_every_band() {
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.clear();
+        assert!(world.publish().bands.is_empty());
+        assert!(world.publish().entities.is_empty());
+    }
+
+    #[test]
+    fn detach_finds_a_band_in_either_order() {
+        // A pair is unordered: (a, b) and (b, a) name the same band.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.detach(b, a);
+        assert!(world.publish().bands.is_empty());
+        // And detaching a pair that was never banded is a no-op.
+        world.detach(a, b);
+        assert!(world.publish().bands.is_empty());
+    }
+
+    #[test]
+    fn attaching_an_existing_pair_retunes_it() {
+        // Re-attaching does not stack a second band; it replaces the spec
+        // of the one already there.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        world.attach(endpoint(a), endpoint(b), band_spec());
+        world.attach(
+            endpoint(a),
+            endpoint(b),
+            BandSpec { rest_length: 50.0, k_linear: 1.0, k_cubic: 0.0 },
+        );
+        assert_eq!(world.bands.len(), 1);
+        assert_eq!(world.bands[0].spec.rest_length, 50.0);
+    }
+
+    #[test]
+    fn attaching_to_a_stale_handle_is_dropped() {
+        // One dead end drops the whole request — no half-attached band.
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let ghost = EntityId { index: 42, generation: 0 };
+        world.attach(endpoint(a), endpoint(ghost), band_spec());
+        assert!(world.publish().bands.is_empty());
     }
 }

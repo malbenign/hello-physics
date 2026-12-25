@@ -7,6 +7,7 @@
 //! to this module: nothing outside can touch the simulation except
 //! through `messages`.
 
+mod band;
 mod body;
 mod collision;
 mod thread;
