@@ -142,7 +142,6 @@ mod tests {
             shape: Shape::Circle { radius: 5.0 },
             position: Vec2::ZERO,
             velocity: Vec2::ZERO,
-            force_active: false,
             token,
         }
     }

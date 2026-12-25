@@ -42,12 +42,6 @@ pub struct EntitySnapshot {
     pub shape: Shape,
     pub position: Vec2,
     pub velocity: Vec2,
-    /// Whether a timed force is currently acting on this body. The old
-    /// cursor-drawn force band needed only this flag, not the force's
-    /// direction or magnitude; bands replaced that draw, so nothing reads
-    /// it until the retirement commit deletes it.
-    #[allow(dead_code)]
-    pub force_active: bool,
     /// The client-chosen correlation label of the `Spawn` that created
     /// this entity, echoed back verbatim. The engine copies it, never
     /// reads it: it lets the renderer match "my request" to "your
@@ -152,20 +146,6 @@ pub enum Command {
     /// endpoint pair — offsets are not part of identity — so a detach needs
     /// only the two handles. A pair that is not banded is a no-op.
     DetachBand { a: EntityId, b: EntityId },
-    /// Relight the timed force on ONE entity, along `direction` (not
-    /// necessarily normalized). An `entity` handle that is stale, dead,
-    /// or unknown is silently dropped by the engine.
-    ///
-    /// Constructed by nobody since the gesture moved to bands — the
-    /// retirement commit deletes this variant and the engine's handling
-    /// of it with it.
-    #[allow(dead_code)]
-    ApplyForce {
-        entity: EntityId,
-        direction: Vec2,
-        magnitude: f32,
-        duration: f32,
-    },
     /// Push every live body AWAY from (or, when `away` is false, TOWARDS) a
     /// point in the world, with a kick that falls off as 1/distance and is
     /// divided by each body's own mass, so a light body flies and a heavy one
@@ -184,10 +164,10 @@ pub enum Command {
     /// are clamped so the falloff cannot run away, and a body sitting exactly
     /// on the origin takes no kick at all — there is no direction to push it.
     Radial { origin: Vec2, strength: f32, away: bool },
-    /// Retire ONE body. Its slot goes dead and its timed force (if any)
-    /// dies with it, so the body can never be lit again — an `ApplyForce`
-    /// addressed to the stale handle is dropped, like every other command.
-    /// A stale, dead, or unknown handle is silently ignored.
+    /// Retire ONE body. Its slot goes dead and every band touching it
+    /// dies with it, so the body can never be banded again — a command
+    /// addressed to the stale handle is dropped, like every other
+    /// command. A stale, dead, or unknown handle is silently ignored.
     ///
     /// Despawning leaves the slot in the arena for recycling; the next
     /// `Spawn` reuses it with a bumped generation, which is what keeps
@@ -198,11 +178,13 @@ pub enum Command {
     /// over"), and because a renderer that despawned in a loop could be
     /// interrupted halfway, leaving a world the user did not ask for.
     ///
-    /// Slots stay in the arena but their generations are bumped, so
-    /// handles published before the clear keep failing to resolve
-    /// afterwards instead of addressing a successor. There is no other
-    /// state to reset: gravity and bounds are constants, and a force
-    /// lives on its slot.
+    /// Slots stay in the arena, dead, and their generations are left
+    /// alone, so handles published before the clear keep failing to
+    /// resolve afterwards — the `Spawn` that recycles a slot bumps its
+    /// generation, so a stale handle never addresses the successor.
+    /// Bands live beside the arena and are retired with everything
+    /// else; there is no other state to reset, gravity and bounds being
+    /// constants.
     Clear,
     /// Window size, so the simulation knows its world bounds.
     Viewport { width: f32, height: f32 },

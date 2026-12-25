@@ -4,7 +4,7 @@ use crate::messages::{BandSpec, BandSnapshot, Endpoint, EntityId, EntitySnapshot
 use macroquad::math::Vec2;
 
 use super::band::{tension, Band};
-use super::body::{half_extents, Body, TimedForce};
+use super::body::{half_extents, Body};
 use super::collision::collide_pair;
 use super::{CORRECTION_PERCENT, PENETRATION_SLOP, RADIAL_MIN_DISTANCE, RESTITUTION};
 
@@ -15,7 +15,6 @@ pub struct Slot {
     pub generation: u32,
     pub alive: bool,
     pub body: Body,
-    pub force: TimedForce,
     /// Client-chosen correlation label, echoed verbatim in snapshots.
     /// The engine stores and copies it, never reads it.
     pub token: u32,
@@ -46,12 +45,11 @@ impl World {
                 slot.generation += 1;
                 slot.alive = true;
                 slot.body = body;
-                slot.force = TimedForce::inert();
                 slot.token = token;
                 return EntityId { index: index as u32, generation: slot.generation };
             }
         }
-        self.slots.push(Slot { generation: 0, alive: true, body, force: TimedForce::inert(), token });
+        self.slots.push(Slot { generation: 0, alive: true, body, token });
         EntityId { index: (self.slots.len() - 1) as u32, generation: 0 }
     }
 
@@ -63,7 +61,6 @@ impl World {
     pub fn despawn(&mut self, entity: EntityId) {
         if let Some(slot) = self.resolve(entity) {
             slot.alive = false;
-            slot.force = TimedForce::inert();
         }
         self.bands.retain(|band| band.a.entity != entity && band.b.entity != entity);
     }
@@ -72,7 +69,6 @@ impl World {
     pub fn clear(&mut self) {
         for slot in self.slots.iter_mut() {
             slot.alive = false;
-            slot.force = TimedForce::inert();
         }
         self.bands.clear();
     }
@@ -176,23 +172,18 @@ impl World {
         needed.min(8)
     }
 
-    /// Integrate all bodies by `dt`: gravity, bands, forces, damping,
-    /// position.
+    /// Integrate all bodies by `dt`: gravity, bands, damping, position.
     fn integrate(&mut self, gravity: Vec2, dt: f32) {
         // Band tension joins gravity in the acceleration accumulation —
         // computed per substep, so the pull exists in the simulation
-        // BETWEEN frames instead of lasting only as long as the app keeps
-        // re-sending it.
+        // BETWEEN frames: a standing force, not one that has to be
+        // re-sent every frame to keep acting.
         let band_accels = self.band_accelerations();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.alive || slot.body.immovable {
                 continue;
             }
-            let mut accel = gravity + band_accels[index];
-            if slot.force.active() {
-                accel += slot.force.acceleration(slot.body.mass);
-                slot.force.elapsed += dt;
-            }
+            let accel = gravity + band_accels[index];
             slot.body.step(accel, dt);
         }
     }
@@ -299,7 +290,6 @@ impl World {
                     shape: s.body.shape,
                     position: s.body.position,
                     velocity: s.body.velocity,
-                    force_active: s.force.active(),
                     token: s.token,
                 })
                 .collect(),
@@ -334,18 +324,6 @@ mod tests {
         assert!(world.resolve(a).is_some());
         assert!(world.resolve(c).is_some());
         assert_eq!(world.publish().entities.len(), 2);
-    }
-
-    #[test]
-    fn despawn_kills_the_force_with_the_body() {
-        let mut world = World::new();
-        let id = world.spawn(Body::new(Shape::Circle { radius: 5.0 }, Vec2::ZERO, Vec2::ZERO), 1);
-        if let Some(slot) = world.resolve(id) {
-            slot.force = TimedForce { direction: Vec2::Y, magnitude: 100.0, duration: 5.0, elapsed: 0.0 };
-            assert!(slot.force.active());
-        }
-        world.despawn(id);
-        assert!(world.resolve(id).is_none());
     }
 
     #[test]
@@ -506,7 +484,6 @@ mod tests {
         let above = body_at(&mut world, Vec2::new(0.0, -100.0), 5.0, 1);
         world.radial(Vec2::ZERO, 2.0e5, true);
         assert!(world.resolve(above).unwrap().body.velocity.y < 0.0);
-        assert!(!world.resolve(above).unwrap().force.active());
         world.step(1.0 / 60.0, Vec2::ZERO, None);
         let moved = world.resolve(above).unwrap().body.position;
         assert!(moved.y < -100.0);

@@ -132,7 +132,6 @@ mod tests {
                 shape: Shape::Circle { radius: 10.0 },
                 position: Vec2::new(100.0, 100.0),
                 velocity: Vec2::ZERO,
-                force_active: false,
                 token: 0,
             },
             EntitySnapshot {
@@ -140,7 +139,6 @@ mod tests {
                 shape: Shape::Circle { radius: 10.0 },
                 position: Vec2::new(105.0, 100.0),
                 velocity: Vec2::ZERO,
-                force_active: false,
                 token: 0,
             },
         ];
@@ -245,7 +243,6 @@ mod tests {
             shape: Shape::Circle { radius: 10.0 },
             position: Vec2::ZERO,
             velocity: Vec2::ZERO,
-            force_active: false,
             token: 0,
         }
     }

@@ -1,6 +1,6 @@
 // HelloPhysics — a "hello, world" 2D physics engine in Rust.
 //
-// Shaped bodies under gravity, with timed force vectors and collisions,
+// Shaped bodies under gravity, with rubber bands and collisions,
 // rendered with macroquad.
 // The engine and the renderer live in separate modules and run on separate
 // threads; they only ever talk through the messages in `messages.rs` —

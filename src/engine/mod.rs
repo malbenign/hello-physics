@@ -3,7 +3,7 @@
 //! Owns all physics state and runs on its own thread at a fixed 60 Hz tick.
 //! Bodies live in a generational arena (`World`); the renderer addresses
 //! them only by the `EntityId` names published in snapshots. `Body`,
-//! `TimedForce`, the contact solver and the arena are deliberately private
+//! `Band`, the contact solver and the arena are deliberately private
 //! to this module: nothing outside can touch the simulation except
 //! through `messages`.
 

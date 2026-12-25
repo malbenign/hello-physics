@@ -1,4 +1,4 @@
-//! Bodies, forces, and the shape geometry that derives mass from them.
+//! Bodies, and the shape geometry that derives mass from them.
 
 use crate::messages::Shape;
 use macroquad::math::Vec2;
@@ -86,30 +86,5 @@ pub fn area(shape: Shape) -> f32 {
     match shape {
         Shape::Circle { radius } => std::f32::consts::PI * radius * radius,
         Shape::Box { half_extents } => 4.0 * half_extents.x * half_extents.y,
-    }
-}
-
-/// A constant force that acts for a fixed duration (a "rocket burn").
-#[derive(Clone, Copy)]
-pub struct TimedForce {
-    pub direction: Vec2, // not necessarily normalized
-    pub magnitude: f32,  // force units
-    pub duration: f32,   // seconds it will act
-    pub elapsed: f32,    // how long it has acted so far
-}
-
-impl TimedForce {
-    pub fn active(&self) -> bool {
-        self.elapsed < self.duration
-    }
-
-    /// F = m * a, so a = F / m along the force direction.
-    pub fn acceleration(&self, mass: f32) -> Vec2 {
-        self.direction.normalize_or_zero() * (self.magnitude / mass)
-    }
-
-    /// A force that will never fire. Fresh slots start inert.
-    pub fn inert() -> Self {
-        Self { direction: Vec2::ZERO, magnitude: 0.0, duration: 0.0, elapsed: 0.0 }
     }
 }

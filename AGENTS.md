@@ -15,6 +15,7 @@ in `src/messages.rs` (commands in, snapshots out).
 | ------------------------- | -------- | ------------------------------------------------- |
 | `src/engine/`             | engine   | All physics state; runs on its own thread at 60 Hz |
 | `src/engine/world.rs`     | engine   | The arena, the step, contacts, and bounds          |
+| `src/engine/band.rs`      | engine   | The band relation and its tension law              |
 | `src/messages.rs`         | contract | `Command`, `Snapshot`, `EntityId`, `Shape`          |
 | `src/controller/`         | app      | Input state machine; gesture semantics             |
 | `src/controller/mod.rs`   | app      | Gesture routing; turns input into commands         |
@@ -91,7 +92,7 @@ Before committing, run:
 
 ```sh
 cargo build
-cargo test          # 93 tests
+cargo test          # 92 tests
 cargo clippy --all-targets
 ```
 

@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use super::body::{area, Body, TimedForce};
+use super::body::{area, Body};
 use super::world::World;
 use super::{DENSITY, TICK};
 
@@ -50,11 +50,6 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
                     }
                     Command::DetachBand { a, b } => {
                         world.detach(a, b);
-                    }
-                    Command::ApplyForce { entity, direction, magnitude, duration } => {
-                        if let Some(slot) = world.resolve(entity) {
-                            slot.force = TimedForce { direction, magnitude, duration, elapsed: 0.0 };
-                        }
                     }
                     Command::Radial { origin, strength, away } => {
                         world.radial(origin, strength, away);

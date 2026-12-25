@@ -4,7 +4,7 @@ A deliberately small 2D physics engine ("hello, world" for engines) plus a macro
 
 ## What it is
 
-Shaped bodies under gravity, with timed force vectors and collisions. The engine and the demo live in separate modules and run on separate threads; they only ever talk through messages — commands in, snapshots out, no shared mutable state, no locks.
+Shaped bodies under gravity, with rubber bands and collisions. The engine and the demo live in separate modules and run on separate threads; they only ever talk through messages — commands in, snapshots out, no shared mutable state, no locks.
 
 ## Architecture
 
