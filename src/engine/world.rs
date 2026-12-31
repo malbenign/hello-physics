@@ -614,6 +614,46 @@ mod tests {
     }
 
     #[test]
+    fn a_teleported_anchor_cannot_launch_the_body() {
+        // The repro: an anchor 5000 px away in one frame — a backgrounded,
+        // stalled or resized window resuming with the cursor far off, which
+        // is exactly one large `Update.position`. The body is at rest, so
+        // `desired_substeps` divides a displacement of zero and returns 1:
+        // the FULL dt lands against the band's whole tension at once, and
+        // the substep cap never sees the acceleration because it reads the
+        // velocity the body has BEFORE this tick's force lands.
+        //
+        // Uncapped the cubic law asks for ~1.1e8 force here and the body
+        // leaves at ~1.9M px/s, past x = 32000 in one tick. Capped, the
+        // tension is bounded and the body stays inside the world.
+        let mut world = World::new();
+        let anchor = body_at(&mut world, Vec2::ZERO, 2.0, 1);
+        if let Some(slot) = world.resolve(anchor) {
+            slot.body.immovable = true;
+        }
+        let body = body_at(&mut world, Vec2::ZERO, 5.0, 2);
+        world.attach(endpoint(anchor), endpoint(body), band_spec());
+        // One giant cursor jump, then one tick.
+        if let Some(slot) = world.resolve(anchor) {
+            slot.body.position = Vec2::new(5000.0, 0.0);
+        }
+        assert_eq!(world.desired_substeps(1.0 / 60.0), 1, "at rest, one substep");
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        let moved = world.resolve(body).unwrap().body;
+        assert!(
+            moved.position.x < 1000.0,
+            "the body must stay in the world, got x = {}",
+            moved.position.x
+        );
+        assert!(
+            moved.velocity.x < 1.0e5,
+            "the velocity must stay bounded, got {}",
+            moved.velocity.x
+        );
+        assert!(moved.position.x.is_finite() && moved.velocity.x.is_finite());
+    }
+
+    #[test]
     fn an_immovable_anchor_takes_no_kick() {
         // The anchor is dragged by the app, not pulled by the band: its
         // inverse mass is zero, so all of the tension lands on the body.

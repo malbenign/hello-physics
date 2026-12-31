@@ -6,6 +6,7 @@
 //! arena rather than in it — a `Vec<Band>` next to the slots, identified by
 //! its endpoint pair, with no handle to mint and nothing to recycle.
 
+use super::BAND_MAX_STRETCH;
 use crate::messages::{BandSpec, Endpoint};
 
 /// A band: two attachment points and the material strung between them.
@@ -24,14 +25,19 @@ pub struct Band {
 /// that stiffens as the band stretches far. The constants ride on the
 /// band's spec, chosen by the APP (they are a tuning artifact, not a
 /// physics constant); the engine only knows how to read them.
+///
+/// The stretch is clamped at `BAND_MAX_STRETCH`, so the cubic term never
+/// runs away: past that point the band pulls as hard as it ever will and
+/// no harder. See the constant for why the substep cap cannot cover this.
 pub fn tension(dist: f32, spec: &BandSpec) -> f32 {
-    let stretch = (dist - spec.rest_length).max(0.0);
+    let stretch = (dist - spec.rest_length).clamp(0.0, BAND_MAX_STRETCH);
     spec.k_linear * stretch + spec.k_cubic * stretch.powi(3)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::BAND_MAX_STRETCH;
     use crate::messages::BandSpec;
 
     /// The app's tuned constants — the tuning record lives app-side, next
@@ -87,5 +93,47 @@ mod tests {
         let s = spec();
         assert!(tension(50.0, &s) < tension(150.0, &s));
         assert!(tension(150.0, &s) < tension(400.0, &s));
+    }
+
+    #[test]
+    fn tension_is_bounded_past_an_absurd_stretch() {
+        // The cubic term has no ceiling of its own: at the app's constants
+        // a 5000 px stretch asks for ~1.1e8, which is a launch, not a pull.
+        // Clamped, the band tops out at the value it carries at the cap and
+        // never exceeds it, however far the endpoints separate.
+        let s = spec();
+        let at_cap = tension(20.0 + BAND_MAX_STRETCH, &s);
+        // The cap is still a strong pull — above the ~51,200 the app needs
+        // to lift the heaviest body — so nothing a gesture can reach loses
+        // any of its strength. It is merely a ceiling.
+        assert!(at_cap > 5.0e4, "the cap must still lift the heaviest body, got {at_cap}");
+        for dist in [1000.0, 5000.0, 1.0e5, f32::MAX] {
+            assert_eq!(
+                tension(dist, &s),
+                at_cap,
+                "tension at {dist} px must equal the capped value"
+            );
+        }
+        // The runaway the clamp exists to stop, measured: unclamped the law
+        // would ask for 0.0009 * 4980^3 ~= 1.1e8 at that same 5000 px.
+        let unclamped = 0.0009_f32 * (5000.0_f32 - 20.0).powi(3);
+        assert!(unclamped > 1.0e8, "sanity: the unclamped law is a launch");
+        assert!(
+            at_cap < unclamped / 100.0,
+            "the cap must bite hard: {at_cap} vs {unclamped}"
+        );
+    }
+
+    #[test]
+    fn the_clamp_does_not_touch_a_real_pull() {
+        // Everything a gesture can actually reach is unmodified: the whole
+        // tuning record still holds, so the feel is unchanged. The cap only
+        // flattens the region past 400 px of stretch.
+        let s = spec();
+        for dist in [0.0, 10.0, 20.0, 100.0, 320.0, 420.0] {
+            let stretch = (dist - s.rest_length).max(0.0);
+            let hooke = s.k_linear * stretch + s.k_cubic * stretch.powi(3);
+            assert_eq!(tension(dist, &s), hooke, "dist {dist} must be untouched");
+        }
     }
 }

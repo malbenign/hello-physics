@@ -49,3 +49,22 @@ pub const CORRECTION_PERCENT: f32 = 0.8;
 /// tick to push them apart. A body sitting EXACTLY on the origin still takes
 /// nothing: there is no direction to normalize.
 pub const RADIAL_MIN_DISTANCE: f32 = 10.0;
+
+/// Furthest a band may stretch before its tension stops growing.
+///
+/// The tension law is cubic, so past some point it stops being a tuning
+/// curve and becomes a launch: at the app's constants a 5000 px stretch
+/// asks for ~1.1e8 force units, and one tick of that puts a body through
+/// the world. The 8-substep cap cannot see it coming, because it is
+/// computed from the velocity bodies ALREADY have, before this tick's
+/// force lands — a band stretched by one large cursor jump divides by a
+/// displacement of zero and returns a single substep for the full dt.
+///
+/// Clamping the stretch, rather than the force, keeps the law honest below
+/// the cap: a body pulled to 3x its rest length still stiffens exactly as
+/// before, and only the absurd region flattens out to a constant pull.
+/// Chosen at 400 px, comfortably past the ~430 px the app's tuning needed
+/// to lift the heaviest body from range, so no real gesture reaches it.
+/// Same class of guard as `RADIAL_MIN_DISTANCE`: a limit on a quantity
+/// that has none of its own, placed next to the law it protects.
+pub const BAND_MAX_STRETCH: f32 = 400.0;
