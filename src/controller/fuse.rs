@@ -58,9 +58,10 @@ pub fn is_armed(fuses: &[PendingBlast], id: EntityId) -> bool {
 /// reads as erratic rather than as a rule. Drawing an arbitrary survivor says
 /// what the app actually intends.
 ///
-/// The caller excludes the two kinds of body that may not take control:
-/// `id` itself, which is committed to going off and so is no longer pickable,
-/// and anything already lit, for the same reason.
+/// The caller excludes the bodies that may not take control: `id` itself,
+/// which is committed to going off and so is no longer pickable, anything
+/// already lit, for the same reason, and the band's dragged anchor, the
+/// cursor's stand-in, which is not a body to fly.
 pub fn successor<'a>(
     ordered: impl Iterator<Item = &'a EntitySnapshot>,
     id: EntityId,

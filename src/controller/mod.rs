@@ -343,6 +343,14 @@ impl Input {
             self.doomed_anchor = None;
         }
 
+        // --- Band anchor: one binding per frame ------------------------------
+        // The band's dragged anchor — the cursor's stand-in — is bound ONCE
+        // here and excluded at EVERY control-selection site below: pick, the
+        // fuse-successor draw, and the reseed. A site added later reuses this
+        // binding instead of re-reading `band_hold`, so the anchor cannot be
+        // missed at a fourth site the way it was at the successor draw.
+        let band_anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
+
         // --- Clear confirmation ---------------------------------------------
         // Cmd+R ASKS before it clears: it is destructive, and one
         // mis-keystroke should not empty the world. Y clears, N or Escape
@@ -571,9 +579,10 @@ impl Input {
             //
             // The dragged anchor is off the menu too: it rides under the
             // cursor, and without the exclusion a click near it would
-            // control the dot instead of the body under it.
-            let anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
-            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id) || Some(id) == anchor);
+            // control the dot instead of the body under it. It is excluded
+            // through the frame's single `band_anchor` binding — the same
+            // one the successor draw and the reseed use.
+            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id) || Some(id) == band_anchor);
 
             if shift_held {
                 if let Some(id) = picked {
@@ -636,25 +645,23 @@ impl Input {
             // erratic rather than as a rule. A draw states the intent plainly:
             // any one of the bodies that can still take control.
             //
-            // Both exclusions still apply, and they are the reason this is a
+            // Three exclusions still apply, and they are the reason this is a
             // filter rather than a raw shuffle: the armed body is no longer
             // pickable, and so is any body already lit — handing control back
             // to a lit body would just get undone by the next frame's
-            // handover. The token body is excluded the same way, by being
-            // frequently still armed.
+            // handover — and so is the band's dragged anchor, the cursor's
+            // stand-in, never a body to fly. The token body is excluded the
+            // same way, by being frequently still armed.
             //
             // The reseed below is deliberately still positional. It runs on
             // every frame the anchor is stale, where a random draw would make
             // control flicker between bodies instead of settling on one.
 
-            // Copied into a local first, because the draw takes `&mut self.rng`
-            // and `self.controlled` is written by the assignment. A small list
-            // by handle alone, and the copy keeps the two borrows plainly
-            // disjoint rather than threading them through a temporary.
-            let burning: Vec<EntityId> =
-                self.pending_blasts.iter().map(|b| b.entity).collect();
-            let armed_pred = |e: EntityId| burning.contains(&e);
-            self.controlled = successor(ordered.iter().copied(), id, &armed_pred, &mut self.rng);
+            // The draw is a method so the exclusion set is testable headlessly
+            // and stated in one place; `band_anchor` is the frame's single
+            // binding, passed in rather than re-read so the draw cannot drift
+            // from pick and the reseed.
+            self.controlled = self.draw_successor(&ordered, id, band_anchor);
 
             self.pending_blasts.push(PendingBlast { entity: id, elapsed: 0.0 });
         }
@@ -730,15 +737,15 @@ impl Input {
         if stale {
             let want_token = self.controlled_token;
             // The dragged anchor is never a control anchor, stale or not:
-            // it is the cursor's stand-in, not a body to fly.
-            let anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
+            // it is the cursor's stand-in, not a body to fly — excluded
+            // through the frame's single `band_anchor` binding again.
             let alive = || {
                 ordered
                     .iter()
                     .filter(|e| {
                         !retiring.contains(&e.id)
                             && !self.is_armed(e.id)
-                            && Some(e.id) != anchor
+                            && Some(e.id) != band_anchor
                     })
             };
             self.controlled = alive()
@@ -791,6 +798,41 @@ impl Input {
         }
 
         self.controlled
+    }
+
+    /// Hand control off after arming `id`: the fuse-successor draw.
+    ///
+    /// The candidate set leaves out three kinds of body: `id` itself, which
+    /// is committed to going off; every body already lit, for the same
+    /// reason; and the band's dragged anchor — the cursor's stand-in, never
+    /// a body to fly. The anchor is the exclusion the arming path used to
+    /// miss: arm a fuse mid-thrust and, when the exploding body is the only
+    /// other one left, the candidate set is exactly the anchor, so control
+    /// landed on the immovable dot for the rest of the hold — and the next
+    /// Cmd+T armed the dot, which read as the anchor being "selected".
+    /// `pick` and the reseed exclude it the same way.
+    ///
+    /// `band_anchor` is the frame's single binding (see `update`), passed in
+    /// rather than re-read from `band_hold` so the draw cannot drift from the
+    /// other two sites. With no candidate left, control becomes `None` and
+    /// the reseed restores it when the world next has a body that can hold it.
+    fn draw_successor(
+        &mut self,
+        ordered: &[&EntitySnapshot],
+        id: EntityId,
+        band_anchor: Option<EntityId>,
+    ) -> Option<EntityId> {
+        // Copied into a local first, because the draw takes `&mut self.rng`:
+        // a small list by handle alone, and the copy keeps the two borrows
+        // plainly disjoint rather than threading them through a temporary.
+        let burning: Vec<EntityId> =
+            self.pending_blasts.iter().map(|b| b.entity).collect();
+        successor(
+            ordered.iter().copied(),
+            id,
+            &|e| burning.contains(&e) || Some(e) == band_anchor,
+            &mut self.rng,
+        )
     }
 }
 
@@ -917,5 +959,49 @@ mod tests {
         input.help_open = true;
         input.sync_pause(&tx);
         assert_eq!(drain(&rx), vec!["pause"]);
+    }
+
+    /// A fake snapshot body with the given handle and token, at the origin —
+    /// the fixture pattern the pick and fuse tests run.
+    fn body(id: EntityId, token: u32) -> EntitySnapshot {
+        EntitySnapshot {
+            id,
+            shape: Shape::Circle { radius: 5.0 },
+            position: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            token,
+        }
+    }
+
+    #[test]
+    fn the_successor_draw_never_lands_control_on_the_dragged_anchor() {
+        // The repro: arm a fuse while the band is held, and the world holds
+        // nothing but the exploding body and the anchor. The candidate set is
+        // then exactly the anchor, and without the exclusion control lands on
+        // the immovable dot for the rest of the hold — and the next Cmd+T
+        // arms the dot, which reads as the anchor being "selected".
+        let lit = EntityId { index: 0, generation: 1 };
+        let anchor = EntityId { index: 1, generation: 1 };
+        let spare = EntityId { index: 2, generation: 1 };
+        let mut input = Input::new();
+        input.pending_blasts = vec![PendingBlast { entity: lit, elapsed: 0.0 }];
+        let lit_body = body(lit, 1);
+        let anchor_body = body(anchor, 3);
+
+        // The anchor is the only candidate left: excluding it leaves nothing
+        // to hand control to, so the draw must answer `None`, every time.
+        let ordered: Vec<&EntitySnapshot> = vec![&lit_body, &anchor_body];
+        for _ in 0..64 {
+            assert_eq!(input.draw_successor(&ordered, lit, Some(anchor)), None);
+        }
+
+        // With a real survivor beside the anchor, control goes to it and
+        // never to the anchor, however the draw lands.
+        let spare_body = body(spare, 4);
+        let ordered: Vec<&EntitySnapshot> = vec![&lit_body, &anchor_body, &spare_body];
+        for _ in 0..64 {
+            let s = input.draw_successor(&ordered, lit, Some(anchor));
+            assert_eq!(s, Some(spare), "only one survivor exists, so it must win");
+        }
     }
 }
