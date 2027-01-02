@@ -58,10 +58,14 @@ pub fn is_armed(fuses: &[PendingBlast], id: EntityId) -> bool {
 /// reads as erratic rather than as a rule. Drawing an arbitrary survivor says
 /// what the app actually intends.
 ///
-/// The caller excludes the bodies that may not take control: `id` itself,
-/// which is committed to going off and so is no longer pickable, anything
-/// already lit, for the same reason, and the band's dragged anchor, the
-/// cursor's stand-in, which is not a body to fly.
+/// The caller's `armed` predicate excludes the bodies that may not take
+/// control as POLICY: anything already lit, which handing control back to
+/// would just get undone by the next frame's handover. Two exclusions are
+/// structural and live here: `id` itself, which is committed to going off
+/// and so is no longer pickable, and MARKER bodies — the cursor's stand-in,
+/// the band's anchor — which are points, not bodies to fly. The marker skip
+/// is what keeps the rule working for a doomed anchor, whose handle no site
+/// knows yet.
 pub fn successor<'a>(
     ordered: impl Iterator<Item = &'a EntitySnapshot>,
     id: EntityId,
@@ -69,7 +73,7 @@ pub fn successor<'a>(
     rng: &mut Random,
 ) -> Option<EntityId> {
     let candidates: Vec<EntityId> = ordered
-        .filter(|e| e.id != id && !armed(e.id))
+        .filter(|e| e.id != id && !armed(e.id) && !e.marker)
         .map(|e| e.id)
         .collect();
 
@@ -300,6 +304,36 @@ mod tests {
         let entities: Vec<EntitySnapshot> = vec![];
         let refs: Vec<&EntitySnapshot> = entities.iter().collect();
         assert_eq!(successor(refs.iter().copied(), a, &none, &mut Random::new()), None);
+    }
+
+    #[test]
+    fn the_successor_never_draws_a_marker() {
+        // A marker is a point, not a body to fly: with one as the only
+        // "survivor" there is nothing to hand control to — and this holds
+        // even though no site knows the marker's handle, which is how a
+        // doomed anchor appears.
+        let lit = EntityId { index: 0, generation: 1 };
+        let marker = EntityId { index: 1, generation: 1 };
+        let spare = EntityId { index: 2, generation: 1 };
+        let mut marker_body = body(marker);
+        marker_body.marker = true;
+        let lit_body = body(lit);
+        let spare_body = body(spare);
+
+        // Marker skipped: the real survivor wins, every draw.
+        let entities = [&lit_body, &marker_body, &spare_body];
+        let refs: Vec<&EntitySnapshot> = entities.to_vec();
+        let mut rng = Random::new();
+        for _ in 0..200 {
+            let s = successor(refs.iter().copied(), lit, &none, &mut rng);
+            assert_eq!(s, Some(spare), "the marker is skipped, so the survivor must win");
+        }
+
+        // Marker only: no candidate, control goes nowhere.
+        let only: Vec<&EntitySnapshot> = vec![&lit_body, &marker_body];
+        for _ in 0..200 {
+            assert_eq!(successor(only.iter().copied(), lit, &none, &mut rng), None);
+        }
     }
 
     #[test]

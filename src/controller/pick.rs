@@ -22,6 +22,14 @@ pub fn pick_reach(shape: Shape) -> f32 {
 }
 
 /// The body under a point, or `None`.
+///
+/// Marker bodies are never pickable: the renderer draws nothing for them,
+/// and a point you cannot see is not a body you can click. The skip is
+/// structural and lives HERE, so no call site can forget it — the
+/// exclusion callback carries the caller's POLICY (armed bodies, retiring
+/// bodies), while the marker rule rides on the snapshot itself. That also
+/// covers a doomed anchor, whose handle no site knows on the frame it
+/// appears.
 pub fn pick(
     entities: &[&EntitySnapshot],
     x: f32,
@@ -31,7 +39,7 @@ pub fn pick(
     let point = Vec2::new(x, y);
     let mut best: Option<(f32, Vec2, EntityId)> = None;
     for e in entities {
-        if excluded(e.id) {
+        if e.marker || excluded(e.id) {
             continue;
         }
         let d = (point - e.position).length() - pick_reach(e.shape);
@@ -129,5 +137,41 @@ mod tests {
         let entities: Vec<EntitySnapshot> = vec![];
         let refs: Vec<&EntitySnapshot> = entities.iter().collect();
         assert_eq!(pick(&refs, 50.0, 50.0, &none), None);
+    }
+
+    #[test]
+    fn pick_skips_marker_bodies() {
+        // A marker is drawn as nothing, so it is not pickable: a click on
+        // the marker's position falls through to the body behind it, or to
+        // nothing if the marker was all there was. The click below lands
+        // deepest inside the MARKER (its center), which is exactly the case
+        // a handle-less exclusion has to get right — a doomed anchor appears
+        // this way, with no handle any site knows yet.
+        let marker = EntityId { index: 0, generation: 1 };
+        let body = EntityId { index: 1, generation: 1 };
+        let entities = [
+            EntitySnapshot {
+                id: marker,
+                shape: Shape::Circle { radius: 10.0 },
+                position: Vec2::new(100.0, 100.0),
+                velocity: Vec2::ZERO,
+                token: 0,
+                marker: true,
+            },
+            EntitySnapshot {
+                id: body,
+                shape: Shape::Circle { radius: 10.0 },
+                position: Vec2::new(105.0, 100.0),
+                velocity: Vec2::ZERO,
+                token: 0,
+                marker: false,
+            },
+        ];
+        let refs: Vec<&EntitySnapshot> = entities.iter().collect();
+        assert_eq!(pick(&refs, 100.0, 100.0, &none), Some(body), "the marker must fall through");
+
+        // Marker only: there is nothing to pick.
+        let only_marker: Vec<&EntitySnapshot> = entities.iter().take(1).collect();
+        assert_eq!(pick(&only_marker, 100.0, 100.0, &none), None);
     }
 }

@@ -344,14 +344,6 @@ impl Input {
             self.doomed_anchor = None;
         }
 
-        // --- Band anchor: one binding per frame ------------------------------
-        // The band's dragged anchor — the cursor's stand-in — is bound ONCE
-        // here and excluded at EVERY control-selection site below: pick, the
-        // fuse-successor draw, and the reseed. A site added later reuses this
-        // binding instead of re-reading `band_hold`, so the anchor cannot be
-        // missed at a fourth site the way it was at the successor draw.
-        let band_anchor = self.band_hold.as_ref().and_then(|h| h.anchor);
-
         // --- Clear confirmation ---------------------------------------------
         // Cmd+R ASKS before it clears: it is destructive, and one
         // mis-keystroke should not empty the world. Y clears, N or Escape
@@ -580,11 +572,12 @@ impl Input {
             // nothing if the armed body was the only one there.
             //
             // The dragged anchor is off the menu too: it rides under the
-            // cursor, and without the exclusion a click near it would
-            // control the dot instead of the body under it. It is excluded
-            // through the frame's single `band_anchor` binding — the same
-            // one the successor draw and the reseed use.
-            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id) || Some(id) == band_anchor);
+            // cursor, and a click near it would control the dot instead of
+            // the body under it. It needs no exclusion HERE — the anchor is
+            // a MARKER, and pick skips markers structurally (a point you
+            // cannot see is not a body you can click), doomed anchor
+            // included, whose handle no site has yet.
+            let picked = pick(&ordered, mx, my, &|id| self.is_armed(id));
 
             if shift_held {
                 if let Some(id) = picked {
@@ -647,23 +640,22 @@ impl Input {
             // erratic rather than as a rule. A draw states the intent plainly:
             // any one of the bodies that can still take control.
             //
-            // Three exclusions still apply, and they are the reason this is a
+            // The exclusions still apply, and they are the reason this is a
             // filter rather than a raw shuffle: the armed body is no longer
             // pickable, and so is any body already lit — handing control back
             // to a lit body would just get undone by the next frame's
-            // handover — and so is the band's dragged anchor, the cursor's
-            // stand-in, never a body to fly. The token body is excluded the
-            // same way, by being frequently still armed.
+            // handover. The band's dragged anchor is excluded too, but
+            // STRUCTURALLY: it is a marker, and the successor draw skips
+            // markers itself, a point never being a body to fly. The token
+            // body is excluded the same way, by being frequently still armed.
             //
             // The reseed below is deliberately still positional. It runs on
             // every frame the anchor is stale, where a random draw would make
             // control flicker between bodies instead of settling on one.
 
             // The draw is a method so the exclusion set is testable headlessly
-            // and stated in one place; `band_anchor` is the frame's single
-            // binding, passed in rather than re-read so the draw cannot drift
-            // from pick and the reseed.
-            self.controlled = self.draw_successor(&ordered, id, band_anchor);
+            // and stated in one place.
+            self.controlled = self.draw_successor(&ordered, id);
 
             self.pending_blasts.push(PendingBlast { entity: id, elapsed: 0.0 });
         }
@@ -739,15 +731,15 @@ impl Input {
         if stale {
             let want_token = self.controlled_token;
             // The dragged anchor is never a control anchor, stale or not:
-            // it is the cursor's stand-in, not a body to fly — excluded
-            // through the frame's single `band_anchor` binding again.
+            // it is a MARKER, skipped here as everywhere — and a doomed
+            // anchor, whose handle no site has yet, is skipped too.
             let alive = || {
                 ordered
                     .iter()
                     .filter(|e| {
                         !retiring.contains(&e.id)
                             && !self.is_armed(e.id)
-                            && Some(e.id) != band_anchor
+                            && !e.marker
                     })
             };
             self.controlled = alive()
@@ -812,17 +804,18 @@ impl Input {
     /// other one left, the candidate set is exactly the anchor, so control
     /// landed on the immovable dot for the rest of the hold — and the next
     /// Cmd+T armed the dot, which read as the anchor being "selected".
-    /// `pick` and the reseed exclude it the same way.
     ///
-    /// `band_anchor` is the frame's single binding (see `update`), passed in
-    /// rather than re-read from `band_hold` so the draw cannot drift from the
-    /// other two sites. With no candidate left, control becomes `None` and
-    /// the reseed restores it when the world next has a body that can hold it.
+    /// The anchor exclusion is now STRUCTURAL: the anchor is a marker, and
+    /// the successor draw skips markers itself, so the draw needs no handle —
+    /// which is also why it covers a doomed anchor, whose handle no site
+    /// knows yet. `pick` and the reseed skip markers the same way.
+    ///
+    /// With no candidate left, control becomes `None` and the reseed
+    /// restores it when the world next has a body that can hold it.
     fn draw_successor(
         &mut self,
         ordered: &[&EntitySnapshot],
         id: EntityId,
-        band_anchor: Option<EntityId>,
     ) -> Option<EntityId> {
         // Copied into a local first, because the draw takes `&mut self.rng`:
         // a small list by handle alone, and the copy keeps the two borrows
@@ -832,7 +825,7 @@ impl Input {
         successor(
             ordered.iter().copied(),
             id,
-            &|e| burning.contains(&e) || Some(e) == band_anchor,
+            &|e| burning.contains(&e),
             &mut self.rng,
         )
     }
@@ -989,13 +982,17 @@ mod tests {
         let mut input = Input::new();
         input.pending_blasts = vec![PendingBlast { entity: lit, elapsed: 0.0 }];
         let lit_body = body(lit, 1);
-        let anchor_body = body(anchor, 3);
+        // The anchor is a MARKER — the exclusion is structural now, keyed to
+        // the flag rather than to a handle, so a doomed anchor (no handle
+        // known yet) is covered by the same rule.
+        let mut anchor_body = body(anchor, 3);
+        anchor_body.marker = true;
 
-        // The anchor is the only candidate left: excluding it leaves nothing
+        // The anchor is the only candidate left: skipping it leaves nothing
         // to hand control to, so the draw must answer `None`, every time.
         let ordered: Vec<&EntitySnapshot> = vec![&lit_body, &anchor_body];
         for _ in 0..64 {
-            assert_eq!(input.draw_successor(&ordered, lit, Some(anchor)), None);
+            assert_eq!(input.draw_successor(&ordered, lit), None);
         }
 
         // With a real survivor beside the anchor, control goes to it and
@@ -1003,7 +1000,7 @@ mod tests {
         let spare_body = body(spare, 4);
         let ordered: Vec<&EntitySnapshot> = vec![&lit_body, &anchor_body, &spare_body];
         for _ in 0..64 {
-            let s = input.draw_successor(&ordered, lit, Some(anchor));
+            let s = input.draw_successor(&ordered, lit);
             assert_eq!(s, Some(spare), "only one survivor exists, so it must win");
         }
     }
