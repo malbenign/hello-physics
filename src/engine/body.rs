@@ -18,11 +18,18 @@ pub struct Body {
     /// yield to contacts, but still push OTHER bodies aside. Set by the
     /// client (hold-to-grow pins the body while held).
     pub immovable: bool,
+    /// A marker body is present but inert: it collides with NOTHING — it
+    /// neither yields to contacts nor pushes others aside — and the
+    /// renderer draws nothing for it (the flag rides in snapshots). It
+    /// still has a handle, echoes its token, and serves as a band
+    /// endpoint: the stand-in for a point the app drags. Set at spawn;
+    /// the engine never learns which gesture spawned it.
+    pub marker: bool,
 }
 
 impl Body {
     pub fn new(shape: Shape, position: Vec2, velocity: Vec2) -> Self {
-        Self { shape, position, velocity, mass: DENSITY * area(shape), immovable: false }
+        Self { shape, position, velocity, mass: DENSITY * area(shape), immovable: false, marker: false }
     }
 
     /// Inverse mass: `0.0` for an immovable body (infinite mass), else

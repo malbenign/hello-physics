@@ -299,6 +299,7 @@ impl Input {
             velocity: Vec2::ZERO,
             shape,
             token: self.next_token,
+            marker: false,
         });
         self.next_token += 1;
     }
@@ -498,6 +499,7 @@ impl Input {
                 velocity: Vec2::ZERO,
                 shape,
                 token: self.next_token,
+                marker: false,
             });
             if self.controlled_token.is_none() {
                 self.controlled_token = Some(self.next_token);
@@ -970,6 +972,7 @@ mod tests {
             position: Vec2::ZERO,
             velocity: Vec2::ZERO,
             token,
+            marker: false,
         }
     }
 

@@ -134,6 +134,7 @@ mod tests {
                 position: Vec2::new(100.0, 100.0),
                 velocity: Vec2::ZERO,
                 token: 0,
+                marker: false,
             },
             EntitySnapshot {
                 id: safe_body,
@@ -141,6 +142,7 @@ mod tests {
                 position: Vec2::new(105.0, 100.0),
                 velocity: Vec2::ZERO,
                 token: 0,
+                marker: false,
             },
         ];
         
@@ -245,6 +247,7 @@ mod tests {
             position: Vec2::ZERO,
             velocity: Vec2::ZERO,
             token: 0,
+            marker: false,
         }
     }
 

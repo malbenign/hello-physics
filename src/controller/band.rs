@@ -55,6 +55,7 @@ pub fn start(cmd_tx: &Sender<Command>, cursor: Vec2, target: EntityId, token: u3
         velocity: Vec2::ZERO,
         shape: Shape::Circle { radius: ANCHOR_RADIUS },
         token,
+        marker: false,
     });
     BandHold { token, target, anchor: None }
 }
@@ -143,6 +144,7 @@ mod tests {
             position: Vec2::ZERO,
             velocity: Vec2::ZERO,
             token,
+            marker: false,
         }
     }
 
@@ -169,7 +171,7 @@ mod tests {
         assert_eq!(hold.target, target);
         assert_eq!(hold.anchor, None);
         match rx.try_recv() {
-            Ok(Command::Spawn { position, velocity, shape, token }) => {
+            Ok(Command::Spawn { position, velocity, shape, token, marker: _ }) => {
                 assert_eq!(position, Vec2::new(120.0, 60.0));
                 assert_eq!(velocity, Vec2::ZERO);
                 assert_eq!(token, 7);

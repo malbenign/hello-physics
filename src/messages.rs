@@ -47,6 +47,12 @@ pub struct EntitySnapshot {
     /// reads it: it lets the renderer match "my request" to "your
     /// entity". NOT an address — commands are sent by `id`.
     pub token: u32,
+    /// Whether this body is a MARKER: a stand-in for a point (the band
+    /// anchor), not an obstacle. The engine collides it with nothing;
+    /// the renderer draws nothing for it. It rides in the snapshot so
+    /// the renderer can honour that without learning any gesture — the
+    /// flag is engine state, and state crosses the boundary this way.
+    pub marker: bool,
 }
 
 /// One end of a band: a body, plus where on that body the band attaches.
@@ -106,7 +112,15 @@ pub enum Command {
     /// expected. `token` is a client-chosen correlation id, echoed
     /// back on the new entity's snapshot so the client can tell which
     /// entity its request produced; the engine never interprets it.
-    Spawn { position: Vec2, velocity: Vec2, shape: Shape, token: u32 },
+    ///
+    /// `marker` flags the body as a MARKER at birth: a stand-in for a
+    /// point, not an obstacle. A marker collides with nothing and the
+    /// renderer draws nothing for it, but it keeps its handle, echoes its
+    /// token, and serves as a band endpoint. The flag is set HERE rather
+    /// than toggled by a later `Update`, so a marker never exists as a
+    /// colliding, drawn body — not even for the tick before the app's
+    /// first command lands on it.
+    Spawn { position: Vec2, velocity: Vec2, shape: Shape, token: u32, marker: bool },
     /// Update one or more attributes of an existing entity. Every field
     /// is optional — the engine applies only what is present, so this is
     /// the general "reshape / retune a body" channel: shape today, other

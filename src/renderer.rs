@@ -407,6 +407,15 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
             }
 
             for (e, &(_, pos)) in b.snap.entities.iter().zip(&drawn) {
+                // A marker body is drawn as NOTHING: it is a point the app
+                // stands in for (the band anchor), not a body. It stays in
+                // the `drawn` map above so bands still resolve their
+                // endpoints through it — the line ends at the marker's
+                // position even though no shape is drawn there.
+                if e.marker {
+                    continue;
+                }
+
                 // The controlled body stands out; the rest recede into a spread
                 // of greys, each body keeping its own shade for as long as it
                 // lives. Control is renderer-side knowledge derived in

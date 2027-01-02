@@ -57,7 +57,7 @@ mod tests {
 
     fn snapshot(entities: &[(EntityId, Vec2, Shape)]) -> Vec<EntitySnapshot> {
         entities.iter().map(|(id, pos, shape)| EntitySnapshot {
-            id: *id, shape: *shape, position: *pos, velocity: Vec2::ZERO, token: 0,
+            id: *id, shape: *shape, position: *pos, velocity: Vec2::ZERO, token: 0, marker: false,
         }).collect()
     }
 

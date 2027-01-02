@@ -28,8 +28,13 @@ pub fn spawn_physics(cmd_rx: Receiver<Command>, snap_tx: SyncSender<Snapshot>) -
             // 1. Drain commands (no blocking — try_recv).
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    Command::Spawn { position, velocity, shape, token } => {
-                        world.spawn(Body::new(shape, position, velocity), token);
+                    Command::Spawn { position, velocity, shape, token, marker } => {
+                        // The marker flag is born with the body: set here
+                        // rather than waiting for an `Update`, so a marker
+                        // never exists as a colliding, drawn body.
+                        let mut body = Body::new(shape, position, velocity);
+                        body.marker = marker;
+                        world.spawn(body, token);
                     }
                     Command::Update { entity, shape, immovable, position } => {
                         if let Some(slot) = world.resolve(entity) {

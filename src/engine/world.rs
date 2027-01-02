@@ -147,7 +147,9 @@ impl World {
         let mut min_half_extent: f32 = f32::MAX;
 
         for slot in self.slots.iter() {
-            if !slot.alive || slot.body.immovable {
+            // Markers are skipped too: nothing collides with them, so
+            // their size sets no tunneling budget and their motion none.
+            if !slot.alive || slot.body.immovable || slot.body.marker {
                 continue;
             }
             let disp = slot.body.velocity.length() * dt;
@@ -231,11 +233,14 @@ impl World {
     fn collide(&mut self) {
         let n = self.slots.len();
         for i in 0..n {
-            if !self.slots[i].alive {
+            // A marker body collides with nothing: it is a point the app
+            // stands in for, not an obstacle. Skip its whole row — no
+            // impulse, no positional correction, in either direction.
+            if !self.slots[i].alive || self.slots[i].body.marker {
                 continue;
             }
             for j in (i + 1)..n {
-                if !self.slots[j].alive {
+                if !self.slots[j].alive || self.slots[j].body.marker {
                     continue;
                 }
                 let mut a = self.slots[i].body;
@@ -291,6 +296,7 @@ impl World {
                     position: s.body.position,
                     velocity: s.body.velocity,
                     token: s.token,
+                    marker: s.body.marker,
                 })
                 .collect(),
             bands: self
@@ -784,5 +790,80 @@ mod tests {
         let ghost = EntityId { index: 42, generation: 0 };
         world.attach(endpoint(a), endpoint(ghost), band_spec());
         assert!(world.publish().bands.is_empty());
+    }
+
+    // --- Markers ---
+
+    /// Spawn a body and flag it as a marker — the app's anchor, minus the
+    /// gesture. The flag is set on the slot the same way the tests set
+    /// `immovable`: the engine sees a flagged body, never a role.
+    fn marker_at(world: &mut World, position: Vec2, radius: f32, token: u32) -> EntityId {
+        let id = body_at(world, position, radius, token);
+        if let Some(slot) = world.resolve(id) {
+            slot.body.marker = true;
+            slot.body.immovable = true;
+        }
+        id
+    }
+
+    #[test]
+    fn a_marker_body_collides_with_nothing() {
+        // The anchor's requirement: a body passing through the marker's
+        // footprint feels nothing — no impulse, no positional correction.
+        // Overlapping bodies (radii 5+5, centers 6 px apart) would shove
+        // each other apart along x with no marker; with one, the free body
+        // falls straight through and keeps its x exactly.
+        let mut world = World::new();
+        let marker = marker_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let free = body_at(&mut world, Vec2::new(6.0, 0.0), 5.0, 2);
+        world.step(1.0 / 60.0, Vec2::new(0.0, 400.0), None);
+        let b = world.resolve(free).unwrap().body;
+        assert_eq!(b.position.x, 6.0, "the free body must pass straight through");
+        assert_eq!(b.velocity.x, 0.0, "no horizontal impulse may land");
+        // Gravity still acts on the free body — a marker skips contacts,
+        // not the simulation — and the marker itself lives on.
+        assert!(b.position.y > 0.0);
+        assert!(world.resolve(marker).is_some());
+    }
+
+    #[test]
+    fn two_plain_bodies_still_collide() {
+        // Regression: the marker skip must not touch ordinary contacts. Two
+        // overlapping free bodies are pushed apart along x by the positional
+        // correction (their closing velocity is zero, so no impulse fires —
+        // the separation is the correction, which is what moves them).
+        let mut world = World::new();
+        let a = body_at(&mut world, Vec2::ZERO, 5.0, 1);
+        let b = body_at(&mut world, Vec2::new(6.0, 0.0), 5.0, 2);
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        assert!(world.resolve(a).unwrap().body.position.x < 0.0, "a must be pushed back");
+        assert!(world.resolve(b).unwrap().body.position.x > 6.0, "b must be pushed forward");
+    }
+
+    #[test]
+    fn a_band_still_pulls_a_marker_endpoint() {
+        // Bands are forces, not contacts: the marker flag must not make the
+        // anchor a dead endpoint. The free body is pulled toward the marker
+        // exactly as it would be toward an immovable plain body.
+        let mut world = World::new();
+        let marker = marker_at(&mut world, Vec2::ZERO, 2.0, 1);
+        let body = body_at(&mut world, Vec2::new(300.0, 0.0), 5.0, 2);
+        world.attach(endpoint(marker), endpoint(body), band_spec());
+        world.step(1.0 / 60.0, Vec2::ZERO, None);
+        assert!(world.resolve(body).unwrap().body.position.x < 300.0);
+    }
+
+    #[test]
+    fn the_snapshot_publishes_the_marker_flag() {
+        // The renderer's invisibility rule reads the flag off the snapshot,
+        // so the flag must ride in it — and a plain body must NOT carry it.
+        let mut world = World::new();
+        let marker = marker_at(&mut world, Vec2::ZERO, 2.0, 1);
+        let plain = body_at(&mut world, Vec2::new(100.0, 0.0), 5.0, 2);
+        let snap = world.publish();
+        let m = snap.entities.iter().find(|e| e.id == marker).unwrap();
+        let p = snap.entities.iter().find(|e| e.id == plain).unwrap();
+        assert!(m.marker, "the flagged body must publish marker = true");
+        assert!(!p.marker, "a plain body must not carry the flag");
     }
 }
