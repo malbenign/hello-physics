@@ -377,11 +377,11 @@ pub async fn run(cmd_tx: &Sender<Command>, snap_rx: Receiver<Snapshot>) {
 
             // Bands, drawn from the snapshot's OWN band list: the line ends
             // where the engine says the band is attached — at the dragged
-            // anchor, never at the live cursor. The anchor needs no special
-            // drawing; it is a tiny body like any other, and the line ends
-            // at it. A band whose endpoint is missing from the map is
-            // skipped — a transient race only, since the engine retires a
-            // band when an endpoint dies.
+            // anchor, never at the live cursor. The anchor is a marker: no
+            // shape is drawn for it, so the line ends at the point where the
+            // cursor stands, one tick behind. A band whose endpoint is
+            // missing from the map is skipped — a transient race only, since
+            // the engine retires a band when an endpoint dies.
             for band in &b.snap.bands {
                 let pa = drawn
                     .iter()

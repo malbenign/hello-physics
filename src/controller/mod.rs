@@ -120,8 +120,8 @@ pub struct Input {
     /// A thrust hold in progress: the anchor spawn we sent, the body the
     /// band pulls, and the anchor's handle once the engine has minted it.
     /// `None` when the left button is not held. The engine never learns
-    /// the gesture exists — it sees a tiny immovable body, an `Update` per
-    /// held frame, and one `AttachBand`.
+    /// the gesture exists — it sees a tiny immovable marker body, an
+    /// `Update` per held frame, and one `AttachBand`.
     band_hold: Option<BandHold>,
     /// A thrust anchor released before the engine minted it: its `Spawn`
     /// is still in flight and nobody knows the handle to retire, so the

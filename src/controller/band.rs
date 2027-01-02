@@ -7,17 +7,19 @@
 //! The state machine reads NO macroquad input of its own: `update` samples
 //! the button and the cursor and passes them in, so the whole gesture is
 //! testable headlessly against fake snapshots, the way pick and fuse are.
-//! The engine never learns a gesture exists — it sees a tiny immovable body,
-//! an `Update` per frame, and an `AttachBand`.
+//! The engine never learns a gesture exists — it sees a tiny immovable
+//! marker body, an `Update` per frame, and an `AttachBand`.
 
 use crate::messages::{BandSpec, Command, Endpoint, EntityId, EntitySnapshot, Shape};
 use macroquad::math::Vec2;
 use std::sync::mpsc::Sender;
 
-/// Radius of the tiny immovable body that stands in for the cursor. Small
-/// enough to read as a dot at the attachment point; the renderer gives it
-/// no special case — it is a body like any other, and pick keeps its
-/// distance through the controller's exclusion.
+/// Radius of the tiny immovable MARKER body that stands in for the cursor.
+/// The renderer draws nothing for a marker, so the anchor reads as the
+/// point the band line ends at rather than a dot, and it collides with
+/// nothing — bodies pass through it. The radius only matters as a shape
+/// the engine can simulate; pick keeps its distance through the
+/// controller's exclusion, not through the drawing.
 pub const ANCHOR_RADIUS: f32 = 2.0;
 
 /// The band's material — the app's tuning record, carried over verbatim
@@ -55,7 +57,9 @@ pub fn start(cmd_tx: &Sender<Command>, cursor: Vec2, target: EntityId, token: u3
         velocity: Vec2::ZERO,
         shape: Shape::Circle { radius: ANCHOR_RADIUS },
         token,
-        marker: false,
+        // The anchor is a MARKER: drawn as nothing, colliding with nothing —
+        // a point the band ends at, not a body in the way.
+        marker: true,
     });
     BandHold { token, target, anchor: None }
 }
@@ -171,11 +175,12 @@ mod tests {
         assert_eq!(hold.target, target);
         assert_eq!(hold.anchor, None);
         match rx.try_recv() {
-            Ok(Command::Spawn { position, velocity, shape, token, marker: _ }) => {
+            Ok(Command::Spawn { position, velocity, shape, token, marker }) => {
                 assert_eq!(position, Vec2::new(120.0, 60.0));
                 assert_eq!(velocity, Vec2::ZERO);
                 assert_eq!(token, 7);
                 assert!(matches!(shape, Shape::Circle { radius } if radius == ANCHOR_RADIUS));
+                assert!(marker, "the anchor is a marker: invisible and non-colliding");
             }
             Ok(_) => panic!("a hold must spawn its anchor, nothing else"),
             Err(_) => panic!("starting a hold must spawn the anchor"),
